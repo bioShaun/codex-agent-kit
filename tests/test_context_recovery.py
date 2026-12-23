@@ -198,6 +198,9 @@ class ContextInstallTests(unittest.TestCase):
         self.target.mkdir()
         self.foreign = {"matcher": "startup", "hooks": [{"type": "command", "command": "existing-hook"}]}
 
+    def mode_restore(self):
+        return installer.managed_hook_groups(self.target)["SessionStart"][1]
+
     def plan(self, enabled=None, overwrite=False):
         self.assertIn("context_recovery", __import__("inspect").signature(installer.plan).parameters,
                       "installer must support the optional context recovery module")
@@ -229,7 +232,8 @@ class ContextInstallTests(unittest.TestCase):
         self.assertEqual(desired, old)
         self.apply(False)
         hooks = json.loads((self.target / "hooks.json").read_text())
-        self.assertEqual(hooks["hooks"]["SessionStart"], [self.foreign])
+        self.assertEqual(hooks["hooks"]["SessionStart"],
+                         [self.foreign, self.mode_restore()])
         self.assertIn("Stop", hooks["hooks"])
 
     def test_owned_hook_drift_requires_explicit_overwrite(self):
@@ -249,12 +253,14 @@ class ContextInstallTests(unittest.TestCase):
         import tomllib
         hooks = tomllib.loads((self.target / "config.toml").read_text())["hooks"]["SessionStart"]
         self.assertEqual(hooks[0], self.foreign)
-        self.assertEqual(len(hooks), 2)
+        self.assertEqual(len(hooks), 3)
+        self.assertEqual(hooks[-1], self.mode_restore())
         self.assertFalse((self.target / "hooks.json").exists())
         desired, old = self.plan()
         self.assertEqual(desired, old)
         self.apply(False)
-        self.assertEqual(tomllib.loads((self.target / "config.toml").read_text())["hooks"]["SessionStart"], [self.foreign])
+        self.assertEqual(tomllib.loads((self.target / "config.toml").read_text())["hooks"]["SessionStart"],
+                         [self.foreign, self.mode_restore()])
 
     def test_conflicting_sources_and_symlinks_are_refused_before_writes(self):
         own = {"hooks": [{"type": "command", "command": "old-context-hook",
@@ -283,7 +289,8 @@ class ContextInstallTests(unittest.TestCase):
         self.assertEqual(config["hooks"], existing["hooks"])
         hooks = json.loads((self.target / "hooks.json").read_text())
         self.assertEqual(hooks["hooks"]["Stop"], original["hooks"]["Stop"])
-        self.assertEqual(len(hooks["hooks"]["SessionStart"]), 1)
+        self.assertEqual(len(hooks["hooks"]["SessionStart"]), 2)
+        self.assertEqual(len(self.context_handlers(hooks)), 1)
         desired, old = self.plan()
         self.assertEqual(desired, old)
 
@@ -312,7 +319,7 @@ class ContextInstallTests(unittest.TestCase):
         self.apply(False, overwrite=True)
         hooks = json.loads((self.target / "hooks.json").read_text())["hooks"]
         self.assertEqual(hooks["PreToolUse"][0]["matcher"], "^collaborationspawn_agent$")
-        self.assertNotIn("SessionStart", hooks)
+        self.assertEqual(hooks["SessionStart"], [self.mode_restore()])
         state = json.loads((self.target / installer.STATE).read_text())
         self.assertFalse(state["context_recovery"]["enabled"])
 

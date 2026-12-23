@@ -2,7 +2,7 @@
 
 将当前 Codex subagent 角色、调度协议和审查工具放在 Git 中维护，让多台机器使用同一套配置，也可以直接在 GitHub 网页或云端开发环境修改后同步。
 
-包含 7 个 Astra 角色、4 个 LazyCodex 角色、按需读取的调度协议、6 个辅助脚本，以及把子代理 `fork_turns` 改写为 `none` 的 PreToolUse hook。配置源是 `bundle/`；请在这里修改，提交后在各机器拉取并安装。
+包含 7 个 Astra 角色、4 个 LazyCodex 角色、按需读取的调度协议、6 个辅助脚本，以及会话调度开关和委派相关的 hook。配置源是 `bundle/`；请在这里修改，提交后在各机器拉取并安装。
 
 ## 安装
 
@@ -22,9 +22,23 @@ python3 install.py --check     # 0=已同步，1=待更新，2=配置/环境错�
 python3 install.py --target /path/to/codex-home --apply
 ```
 
-安装后新开 Codex 主会话，确认角色列表和实际子会话的模型、effort，并在 `/hooks` 信任 `force_fork_turns_none.py`。安装检查只证明文件及配置同步，不能证明某台机器的模型账号有权限，也不能证明实际运行时只读隔离。
+安装后新开 Codex 主会话，确认角色列表和实际子会话的模型、effort，并在 `/hooks` 核对并信任 `astra_mode.py` 的两条注册、`force_fork_turns_none.py` 和 `reviewer_start_contract.py`。安装检查只证明文件及配置同步，不能证明某台机器的模型账号有权限，也不能证明实际运行时只读隔离。
 
-若全局 `AGENTS.md` 是多家 agent 共用的符号链接，安装器默认拒绝修改链接。已经在共享指令中配置了 `astra-planner.md` 入口的机器（包括本次配置来源机器），安装、预览和检查时均追加 `--skip-instructions`。没有入口时，应在共享指令来源中手工加入“Codex Root 委派前读取实际安装目录下的 astra-planner.md，使用 astra_* 角色；子 agent 按 TaskSpec 执行”，再使用该选项。
+若全局 `AGENTS.md` 是多家 agent 共用的符号链接，安装器默认拒绝修改链接。已经在共享指令中配置了 `astra-planner.md` 入口的机器（包括本次配置来源机器），安装、预览和检查时均追加 `--skip-instructions`。手工维护入口时，确保委派规则仅在 Astra ON 时生效，OFF 时按 Codex 原生规则调度。
+
+## 当前会话的调度开关
+
+安装或升级后新开一次 Codex 主会话，先在 `/hooks` 确认 `UserPromptSubmit` 和 `SessionStart` 下的 `astra_mode.py` 均已启用并受信任。之后在**对话框**中单独发送一条小写消息即可，无需重启。命令会作为普通消息提交给模型，可能消耗少量 token。在句子里提及命令不会触发切换。
+
+| 消息 | 当前会话的效果 |
+|---|---|
+| `astra status` | 查看当前调度模式。新会话默认为 ON |
+| `astra off` | 按 Codex 原生规则决定是否委派。跳过 Astra 角色路由、TaskSpec 和自动审查要求，停止强制改写 `fork_turns` 和注入 Reviewer 提醒 |
+| `astra on` | 恢复 Astra 调度和上述两项 hook 行为 |
+
+切换只影响之后的调度，保留已运行的子任务、原生 subagent 能力、个人和项目的其他约束及可选的任务恢复模块。已加载的角色、模型默认值、历史上下文和权限仍保留。显式选择某个自定义角色时，该角色自己的指令仍有效。
+
+`UserPromptSubmit` 每轮读取模式，`SessionStart` 在 resume 和 compact 时恢复模式。OFF 用安装目录下的空目录 `.astra-mode/<session_id>.off` 表示，ON 移除此标记。模式标记不保存消息，不修改全局配置。相同安装目录和相同会话 ID 共用状态。没有收到本轮状态确认或出现超时时，检查 `/hooks`、安装目录写权限，再用 `astra status` 核实。
 
 ## 更新与云端编辑
 
@@ -50,7 +64,8 @@ python3 install.py --target /path/to/codex-home --apply
 | `bundle/config.toml` | 合并其中的审查模型、子代理开关与默认子模型、并发参数 |
 | `bundle/astra-planner.md`、`bundle/protocols/manifest.json` 及其专项协议 | 安装完整协议集，按实际安装目录替换路径占位符；受管文件支持漂移检查和备份 |
 | 6 个辅助脚本 | 安装到目标目录根部；脚本通过相邻文件定位依赖 |
-| `bundle/hooks/force_fork_turns_none.py` | 安装到 `hooks/`，把受管 PreToolUse 条目合并进已有 hook 配置 |
+| `bundle/hooks/astra_mode.py` | 注册 UserPromptSubmit 和 SessionStart，供委派 hook 共用会话状态 |
+| `bundle/hooks/force_fork_turns_none.py`、`reviewer_start_contract.py` | 合并 PreToolUse 和 SubagentStart 条目，OFF 时不改动调用和子代理上下文 |
 | 全局指令 | 更新带标记的简短入口；非空 `AGENTS.override.md` 优先，否则使用 `AGENTS.md` |
 | 本机记录 | `.codex-agent-kit.json` 保存受管文件哈希，`backups/` 保存每次修改前的版本 |
 
@@ -86,7 +101,7 @@ python3 install.py --check                                # 后续检查会记�
 
 共享全局 AGENTS.md 的符号链接环境继续加 `--skip-instructions`。安装后在 Codex `/hooks` 信任恢复 hook，并新开会话。新安装的恢复 hook 使用 `python3` 和脚本路径，不绑定安装时的解释器。已有 registration 若与磁盘上的受管 handler 一致（含旧的绝对解释器路径）会原样保留，升级后不必重新信任。完整步骤和任务状态用法见 [上下文恢复部署](docs/context-recovery.md)。脚本与协议随仓库同步，任务状态留在对应项目内，不随配置部署搬运。
 
-## 子代理 fork_turns 护栏
+## Astra ON 时的子代理 fork_turns 护栏
 
 `bundle/hooks/force_fork_turns_none.py` 是一条 PreToolUse command hook。Codex 在省略 `fork_turns` 时默认继承父会话全部历史。参数还不是 `"none"` 时，hook 复制完整的原始 `tool_input`，只把 `fork_turns` 改成 `"none"`，并同时返回 `permissionDecision: "allow"` 和 `updatedInput`。已经是 `"none"` 时不输出、直接放行。输入无法解析，或事件明显不是这次验证过的调用时，失败开：退出码 0、没有 stdout，也不打印回溯。失败的改写不会改变原来的派发；非零退出或拒绝派发会把解析错误变成一次失败的委派。
 
@@ -94,7 +109,7 @@ python3 install.py --check                                # 后续检查会记�
 
 安装器还会注册 `SubagentStart` hook。启动 `astra_reviewer` 时，它会提醒 Reviewer 按 TaskSpec 指定的类型输出首行状态。安装后在 Codex `/hooks` 中检查并信任这条 hook。Root 仍会核对首行格式和审查类型。
 
-安装器优先沿用受管 hook 所在的文件。两份配置各有受管 hook 时，需要手动协调来源。首次安装时，若只有 `config.toml` 含事件处理器，安装器会把两条受管 hook 写入内联表。其他情况下写入目标目录下的 [`hooks.json`](https://developers.openai.com/codex/hooks)。用户添加的 hook 会保留。受管条目的本地改动需要显式指定 `--overwrite-local`。受管命令和用户处理器共用一个 matcher 组，或自定义包装命令引用受管脚本或留有安装标记时，需要手动协调，以保留用户的其他操作。内联合并会重排 TOML，原始配置和注释可在备份中查看。
+安装器优先沿用受管 hook 所在的文件。两份配置各有受管 hook 时，需要手动协调来源。首次安装时，若只有 `config.toml` 含事件处理器，安装器会把四条受管 hook 写入内联表。其他情况下写入目标目录下的 [`hooks.json`](https://developers.openai.com/codex/hooks)。用户添加的 hook 会保留。受管条目的本地改动需要显式指定 `--overwrite-local`。受管命令和用户处理器共用一个 matcher 组，或自定义包装命令引用受管脚本或留有安装标记时，需要手动协调，以保留用户的其他操作。内联合并会重排 TOML，原始配置和注释可在备份中查看。
 
 ## 备份与恢复
 

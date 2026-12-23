@@ -20,6 +20,8 @@ from __future__ import annotations
 import json
 import sys
 
+from astra_mode import disabled
+
 REVIEWER_AGENT_TYPE = "astra_reviewer"
 
 # Keep aligned with bundle/protocols/review.md first-line contract.
@@ -36,7 +38,7 @@ ADDITIONAL_CONTEXT = (
 
 def decision(event: object) -> dict | None:
     """Return the additionalContext payload, or None to leave startup alone."""
-    if not isinstance(event, dict):
+    if not isinstance(event, dict) or disabled(event):
         return None
     if "hook_event_name" in event and event["hook_event_name"] != "SubagentStart":
         return None

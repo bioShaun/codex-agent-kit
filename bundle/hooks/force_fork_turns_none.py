@@ -36,6 +36,8 @@ from __future__ import annotations
 import json
 import sys
 
+from astra_mode import disabled
+
 # Exact tool_name observed on Codex 0.160.1 multi_agent_v2. Not a prefix and
 # not the documented Agent alias, which did not match in that test.
 VERIFIED_TOOL_NAME = "collaborationspawn_agent"
@@ -43,7 +45,7 @@ VERIFIED_TOOL_NAME = "collaborationspawn_agent"
 
 def decision(event: object) -> dict | None:
     """Return the allow+updatedInput object, or None to leave the call alone."""
-    if not isinstance(event, dict):
+    if not isinstance(event, dict) or disabled(event):
         return None
     # An explicit foreign event or tool must not gain a fork_turns field.
     # Missing tool_name still rewrites: the installed matcher already selected

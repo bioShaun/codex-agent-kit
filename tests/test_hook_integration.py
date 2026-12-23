@@ -38,13 +38,15 @@ class CombinedHookTests(unittest.TestCase):
         self.install(True)
         document = json.loads((self.target / "hooks.json").read_text())
         self.assert_spawn(document)
-        self.assertEqual(len(document["hooks"]["SessionStart"]), 1)
+        self.assertEqual(len(document["hooks"]["SessionStart"]), 2)
+        mode_restore = document["hooks"]["SessionStart"][-1]
+        self.assertIn("astra_mode.py", mode_restore["hooks"][0]["command"])
         desired, old = installer.plan(self.target)
         self.assertEqual(desired, old)
         self.install(False)
         document = json.loads((self.target / "hooks.json").read_text())
         self.assert_spawn(document)
-        self.assertFalse(document["hooks"]["SessionStart"])
+        self.assertEqual(document["hooks"]["SessionStart"], [mode_restore])
 
     def test_inline_hooks_keep_both_managed_groups_and_user_handler(self):
         self.target.mkdir()
@@ -55,7 +57,7 @@ class CombinedHookTests(unittest.TestCase):
         parsed = tomllib.loads((self.target / "config.toml").read_text())
         self.assert_spawn(parsed)
         self.assertEqual(parsed["hooks"]["Stop"], config["hooks"]["Stop"])
-        self.assertEqual(len(parsed["hooks"]["SessionStart"]), 1)
+        self.assertEqual(len(parsed["hooks"]["SessionStart"]), 2)
         self.assertEqual(*installer.plan(self.target))
 
     def test_metadata_only_json_keeps_existing_inline_event_source(self):

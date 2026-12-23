@@ -38,6 +38,7 @@ HOOK_TIMEOUT_SECONDS = 10
 REVIEWER_HOOK_SCRIPT = "hooks/reviewer_start_contract.py"
 REVIEWER_HOOK_GROUP_STATE = "reviewer_start_contract"
 REVIEWER_MATCHER = "^astra_reviewer$"
+MODE_SCRIPT = "hooks/astra_mode.py"
 
 
 def digest(data: bytes) -> str:
@@ -141,6 +142,18 @@ def desired_reviewer_hook_group(target: Path) -> dict:
                 "additionalContextLimit": 2500,
             }
         ],
+    }
+
+
+def managed_hook_groups(target: Path) -> dict[str, tuple[str, dict]]:
+    mode = {"hooks": [{"type": "command", "command": hook_command(target, MODE_SCRIPT),
+                       "timeout": HOOK_TIMEOUT_SECONDS,
+                       "statusMessage": "Reading Astra scheduling mode"}]}
+    return {
+        "PreToolUse": (HOOK_GROUP_STATE, desired_hook_group(target)),
+        "SubagentStart": (REVIEWER_HOOK_GROUP_STATE, desired_reviewer_hook_group(target)),
+        "UserPromptSubmit": ("astra_prompt", mode),
+        "SessionStart": ("astra_restore", {**mode, "matcher": "^(resume|compact)$"}),
     }
 
 
@@ -290,7 +303,7 @@ def plan_hook_installation(target: Path, merged_config: dict, capture,
                            previous: dict, overwrite_local: bool) -> tuple[bytes | None, dict | None]:
     """Choose one hook file and merge this kit's managed hook groups into it.
 
-    Merges PreToolUse (fork_turns) and SubagentStart (reviewer contract). Codex
+    Merges the delegation guards and per-session scheduling hooks. Codex
     loads hooks.json and inline [hooks] together and warns when a single layer
     has both. Prefer hooks.json for a layer that does not already have hook
     config. If inline [hooks] is already the only source, merge there so this
@@ -299,10 +312,8 @@ def plan_hook_installation(target: Path, merged_config: dict, capture,
     relocate user hooks. A mixed matcher group is refused even with
     --overwrite-local, because replacing it would drop the other handlers.
     """
-    spawn_group = desired_hook_group(target)
-    reviewer_group = desired_reviewer_hook_group(target)
-    spawn_prior = prior_hook_hash(previous, HOOK_GROUP_STATE)
-    reviewer_prior = prior_hook_hash(previous, REVIEWER_HOOK_GROUP_STATE)
+    groups = {event: (group, prior_hook_hash(previous, key))
+              for event, (key, group) in managed_hook_groups(target).items()}
     raw = capture(HOOKS_JSON)
     document = load_hooks_document(raw)
     toml_hooks = merged_config.get("hooks", {})
@@ -311,11 +322,8 @@ def plan_hook_installation(target: Path, merged_config: dict, capture,
     json_hooks = document.get("hooks", {}) if document is not None else {}
 
     def any_managed_hits(hooks_table: dict) -> bool:
-        spawn = managed_indexes(event_hook_entries(hooks_table, "PreToolUse"),
-                                spawn_group, spawn_prior, "PreToolUse")
-        reviewer = managed_indexes(event_hook_entries(hooks_table, "SubagentStart"),
-                                   reviewer_group, reviewer_prior, "SubagentStart")
-        return bool(spawn or reviewer)
+        return any(managed_indexes(event_hook_entries(hooks_table, event), group, prior, event)
+                   for event, (group, prior) in groups.items())
 
     json_has = any_managed_hits(json_hooks)
     toml_has = any_managed_hits(toml_hooks)
@@ -332,18 +340,12 @@ def plan_hook_installation(target: Path, merged_config: dict, capture,
 
     def apply_managed(hooks: dict) -> bool:
         changed = False
-        spawn_updated = reconcile_managed_event(
-            event_hook_entries(hooks, "PreToolUse"), spawn_group, spawn_prior,
-            overwrite_local, "PreToolUse")
-        if spawn_updated is not None:
-            hooks["PreToolUse"] = spawn_updated
-            changed = True
-        reviewer_updated = reconcile_managed_event(
-            event_hook_entries(hooks, "SubagentStart"), reviewer_group, reviewer_prior,
-            overwrite_local, "SubagentStart")
-        if reviewer_updated is not None:
-            hooks["SubagentStart"] = reviewer_updated
-            changed = True
+        for event, (group, prior) in groups.items():
+            updated = reconcile_managed_event(
+                event_hook_entries(hooks, event), group, prior, overwrite_local, event)
+            if updated is not None:
+                hooks[event] = updated
+                changed = True
         return changed
 
     hooks_json_bytes = raw
@@ -369,7 +371,10 @@ def plan_hook_installation(target: Path, merged_config: dict, capture,
 
 def instruction_text(old: str, target: Path) -> str:
     block = (f"{BEGIN}\n## Native Codex delegation\n\n"
-             f"Codex Root 在委派实现、验证或独立审查前，读取 `{target}/astra-planner.md`，"
+             "以本轮 Hook 提供的 Astra 模式为准，默认 ON。OFF 时跳过本段委派规则，按 Codex 原生方式调度。"
+             "单独发送 astra on、astra off、astra status 时只报告本轮 Hook 确认的结果，"
+             "没有本轮确认则提示检查 /hooks，不能根据历史推断成功。\n\n"
+             f"ON 时 Codex Root 在委派实现、验证或独立审查前，读取 `{target}/astra-planner.md`，"
              "按入口只读取本轮所需的专项协议，并使用 `astra_*` 角色；当前上下文已有时复用。协议变化或上下文压缩丢失关键规则时补读。"
              "普通问答不触发完整委派流程。子 agent 不读该协议，按 Root 的自包含 TaskSpec 执行。"
              "目标项目的 AGENTS.md 提供项目约束。\n"
@@ -514,7 +519,7 @@ def plan(target: Path, overwrite_local: bool = False, skip_instructions: bool = 
             "@@CODEX_HOME@@", str(target)).encode()
 
     desired["templates/task-state.json"] = (BUNDLE / "templates/task-state.json").read_bytes()
-    for script_rel in (HOOK_SCRIPT, REVIEWER_HOOK_SCRIPT):
+    for script_rel in (MODE_SCRIPT, HOOK_SCRIPT, REVIEWER_HOOK_SCRIPT):
         hook_script = (BUNDLE / script_rel).read_bytes()
         compile(hook_script, script_rel, "exec")
         desired[script_rel] = hook_script
@@ -595,11 +600,8 @@ def plan(target: Path, overwrite_local: bool = False, skip_instructions: bool = 
     managed = {rel: digest(data) for rel, data in desired.items()
                if rel not in ("config.toml", "hooks.json", instruction_name)}
     state = {"version": 1, "files": managed, "context_recovery": context_state,
-             "hook_groups": {
-                 HOOK_GROUP_STATE: digest(canonical_json(desired_hook_group(target))),
-                 REVIEWER_HOOK_GROUP_STATE: digest(
-                     canonical_json(desired_reviewer_hook_group(target))),
-             }}
+             "hook_groups": {key: digest(canonical_json(group))
+                             for key, group in managed_hook_groups(target).values()}}
     desired[STATE] = (json.dumps(state, indent=2) + "\n").encode()
     old = {rel: capture(rel) for rel in desired}
     return desired, old
@@ -717,6 +719,7 @@ def main() -> int:
         print(f"APPLY PASS: {len(changed)} files changed and read back")
         if backup:
             print(f"Backup: {backup}")
+        print("Review and trust hooks/astra_mode.py for UserPromptSubmit and SessionStart in /hooks.")
         print("Start a new Codex session to verify role loading and model access on this machine.")
         return 0
     except (OSError, ValueError, KeyError, TypeError) as error:
