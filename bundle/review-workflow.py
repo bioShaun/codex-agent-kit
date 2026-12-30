@@ -290,22 +290,30 @@ def goal_route(spec, *, stop=False, previews=0, stalled=0):
             raise WorkflowError('invalid goal_history owner or status')
         if status == 'initial' and goal in goals:
             raise WorkflowError('initial cannot reset goal_history')
-        state = goals.setdefault(goal, dict(failed_fixes=0, total_failures=0, action='retry'))
+        state = goals.setdefault(goal, dict(failed_fixes=0, total_failures=0, action='retry',
+                                            failed_fixes_by_owner={'worker': 0, 'root': 0},
+                                            required_owner=None))
         if status == 'replanned' and owner != 'root':
             raise WorkflowError('only root may replan')
         if state['action'] == 'replan' and status != 'replanned':
             raise WorkflowError('replan required before another repair')
-        if state['action'] == 'root_takeover' and owner != 'root':
+        # A retry after Root's first failure is still a Root-only retry.
+        if state['required_owner'] == 'root' and owner != 'root':
             raise WorkflowError('root_takeover required before another repair')
+        counts = state['failed_fixes_by_owner']
         if status == 'failed':
-            if state['action'] == 'root_takeover':
-                state['failed_fixes'] = 0
-            state['failed_fixes'] += 1
+            counts[owner] += 1
             state['total_failures'] += 1
         else:
-            state['failed_fixes'] = 0
+            counts.update(worker=0, root=0)
+            state['required_owner'] = None
+        state['failed_fixes'] = counts[owner]
         state['status'] = status
         state['action'] = repair_route(owner, state['failed_fixes'], False, 0, 0)['action']
+        if state['action'] == 'root_takeover':
+            state['required_owner'] = 'root'
+            # Start the Root's takeover budget separately from any earlier repair.
+            counts['root'] = 0
     result = repair_route('root', 0, stop, previews, stalled)
     priority = ['retry', 'check_outcome', 'root_takeover', 'replan']
     action = max([result['action']] + [s['action'] for s in goals.values()], key=priority.index)

@@ -63,7 +63,7 @@ class ReviewerStartContractTests(unittest.TestCase):
         self.assert_injected(event(None))
 
     def test_non_reviewer_agent_is_left_alone(self):
-        for agent_type in ("astra_locator", "astra_worker", "explorer"):
+        for agent_type in ("astra_locator", "astra_worker", "astra_evaluator", "explorer"):
             with self.subTest(agent_type=agent_type):
                 self.assert_unchanged(event(agent_type))
 
