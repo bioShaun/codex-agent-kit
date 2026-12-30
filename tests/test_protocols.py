@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,105 @@ class ProtocolBundleTests(unittest.TestCase):
     def run_workflow(self, *args):
         return subprocess.run([sys.executable, str(self.target / "review-workflow.py"), *args],
                               capture_output=True, text=True)
+
+    def test_conditional_routes_available_before_protocol_reads(self):
+        self.install()
+        entry = (self.target / 'AGENTS.md').read_text()
+        for name in ('AGENTS.md', 'astra-planner.md', 'protocols/execution.md'):
+            text = (self.target / name).read_text()
+            self.assertIn('纯展示', text)
+            self.assertNotIn('实质行为变化', text)
+        reviewer = tomllib.loads((self.target / 'agents/astra_reviewer.toml').read_text())['developer_instructions']
+        self.assertIn('non-blocking', reviewer)
+        self.assertIn('unaffected', reviewer)
+        self.assertIn('OFF 时跳过本段', entry)
+        self.assertIn('大范围探索前', entry)
+        self.assertIn('必须委派', entry)
+        self.assertIn('独立交付', entry)
+        self.assertIn('简单任务', entry)
+        for role in ('locator', 'explorer', 'worker_fast', 'worker', 'validator',
+                     'validator_complex', 'reviewer'):
+            self.assertIn(f'`astra_{role}`', entry)
+        self.assertIn('截断', (self.target / 'astra-planner.md').read_text())
+        self.assertIn('完成通知', (self.target / 'protocols/execution.md').read_text())
+        self.assertNotIn('上游默认偏向显式触发', (self.target / 'protocols/delegation.md').read_text())
+
+    def test_correction_starts_at_first_defect_and_keeps_evidence_limits(self):
+        self.install()
+        execution = (self.target / 'protocols/execution.md').read_text()
+        review = (self.target / 'protocols/review.md').read_text()
+        for term in ('首次收到 `REQUEST_CHANGES`', '修复 TaskSpec', '应放行', '应拒绝',
+                     '重叠命中', '未命中'):
+            self.assertIn(term, execution)
+        for term in ('初始遗漏', '修复不完整', '修复引入', '范围变化', '无法确定',
+                     '不改变验收', 'fresh Reviewer'):
+            self.assertIn(term, review)
+
+    def test_reviewer_receives_coverage_rule_directly(self):
+        self.install()
+        role = tomllib.loads((self.target / 'agents/astra_reviewer.toml').read_text())
+        rules = role['developer_instructions']
+        for term in ('first defect', 'related entry points', 'allowed and rejected',
+                     'remaining coverage', 'Do not execute project tests unless'):
+            self.assertIn(term, rules)
+        self.assertEqual(role['sandbox_mode'], 'read-only')
+
+    def test_root_sees_usage_check_and_repair_route_before_review(self):
+        self.install()
+        entry = (self.target / 'astra-planner.md').read_text()
+        execution = (self.target / 'protocols/execution.md').read_text()
+        self.assertIn('用户效果验收', entry)
+        self.assertIn('重复失败与接管', entry)
+        self.assertIn('不给答案', execution)
+        self.assertIn('root_takeover', execution)
+        self.assertIn('previous_stop', (self.target / 'protocols/review.md').read_text())
+
+    def test_evaluator_is_registered_and_kept_separate_from_reviewer(self):
+        self.install()
+        config = tomllib.loads((self.target / 'config.toml').read_text())
+        self.assertIn('astra_evaluator', config['agents'])
+        path = self.target / config['agents']['astra_evaluator']['config_file']
+        role = tomllib.loads(path.read_text())
+        self.assertEqual((role['model'], role['model_reasoning_effort']), ('gpt-6.3-astra', 'high'))
+        self.assertEqual(role['sandbox_mode'], 'read-only')
+        self.assertFalse(role['agents']['enabled'])
+        for term in ('user-visible', 'BLOCKED', 'PARTIAL', 'source code', 'Never spawn'):
+            self.assertIn(term, role['developer_instructions'])
+        for file in ('AGENTS.md', 'protocols/delegation.md', 'protocols/tasks.md', 'protocols/execution.md'):
+            self.assertIn('astra_evaluator', (self.target / file).read_text())
+
+    def test_installed_goal_and_delivery_rules(self):
+        self.install()
+        for file, terms in {'AGENTS.md': ['实际收到', '同一目标'],
+                            'protocols/tasks.md': ['核对总数', '独占'],
+                            'protocols/delegation.md': ['unknown agent_type', '不要重复派发'],
+                            'protocols/execution.md': ['真实样板', 'route --history'],
+                            'protocols/review.md': ['verify-delivery', 'goal_history']}.items():
+            for term in terms:
+                self.assertIn(term, (self.target / file).read_text())
+
+    def test_explorer_reuse_depends_on_prior_material(self):
+        self.install()
+        routing = (self.target / 'protocols/delegation.md').read_text()
+        for term in ('复用 Explorer 前', '依赖原始材料', '简短摘要', '不设固定',
+                     '不得用旧 Reviewer'):
+            self.assertIn(term, routing)
+
+    def test_live_review_and_dispatch_boundaries(self):
+        self.install()
+        protocols = self.target / 'protocols'
+        routing = (protocols / 'delegation.md').read_text()
+        review = (protocols / 'review.md').read_text()
+        tasks = (protocols / 'tasks.md').read_text()
+        explorer = tomllib.loads((self.target / 'agents/astra_explorer.toml').read_text())
+        for term in ('send_message', '审查期间', '不得建议', '严重程度', 'fresh Reviewer'):
+            self.assertIn(term, review)
+        self.assertIn('审查期间', routing)
+        for term in ('spawn_agent', 'followup_task', '工作目录', '标准输入', '断言', '普通目录'):
+            self.assertIn(term, tasks)
+        self.assertIn('non-Git', explorer['developer_instructions'])
+        self.assertIn('tracked files', explorer['developer_instructions'])
+        self.assertEqual(explorer['sandbox_mode'], 'read-only')
 
     def test_install_protocol_bundle_and_local_drift(self):
         self.install()
@@ -60,6 +160,7 @@ class ProtocolBundleTests(unittest.TestCase):
         source.mkdir()
         (source / "instructions.md").write_text("Review the bounded fixture.\n")
         request = {"review_kind": "code", "scope_id": "protocol-regression",
+                   "user_check": {"internal_reason": "protocol hash regression fixture"},
                    "isolation_requirement": "ordinary", "instructions_file": "instructions.md",
                    "files": ["instructions.md"], "required_files": ["instructions.md"]}
         spec_path = source / "spec.json"

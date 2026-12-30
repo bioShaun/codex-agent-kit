@@ -11,6 +11,44 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class MetricsTests(unittest.TestCase):
+    def test_guardian_is_distinct_without_changing_parent_roles(self):
+        work = ROOT / '.work'
+        work.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as directory:
+            base = Path(directory)
+            stamp = '2026-12-23T00:00:00Z'
+            entries = []
+            for name, source in [('main', 'vscode'), ('approval', {'subagent': {'other': 'guardian'}}),
+                                 ('review', {'subagent': {'thread_spawn': {'parent_thread_id': 'main'}}}),
+                                 ('other', {'subagent': {'other': 'future'}})]:
+                meta = {'id': name, 'source': source}
+                if name != 'main':
+                    meta['parent_thread_id'] = 'main'
+                events = [{'type': 'session_meta', 'payload': meta}]
+                for event in ('task_started', 'task_complete'):
+                    events.append({'timestamp': stamp, 'type': 'event_msg',
+                                   'payload': {'type': event, 'turn_id': 't'}})
+                events.extend([{'timestamp': stamp, 'type': 'token_usage_record', 'payload': {
+                    'thread_id': name, 'turn_id': 't', 'response_id': 'r',
+                    'usage': {'input_tokens': 5, 'cached_input_tokens': 2, 'output_tokens': 1}}}] * 2)
+                (base / name).write_text('\n'.join(map(json.dumps, events)))
+                entries.append({'role': 'root' if name == 'main' else 'child',
+                                'rollout': name, 'turn_ids': ['t']})
+            spec = base / 'spec.json'
+            spec.write_text(json.dumps({'work_id': 'w', 'project': 'p', 'task_type': 'test',
+                                        'started_at': stamp, 'outcome': 'UNKNOWN', 'threads': entries}))
+            cmd = [sys.executable, ROOT / 'bundle/work-package-metrics.py', '--spec', spec]
+            result = json.loads(subprocess.check_output(cmd))
+            self.assertIn('by_thread_kind', result)
+            self.assertEqual({r['kind']: r['responses'] for r in result['by_thread_kind']},
+                             {'root': 1, 'guardian': 1, 'delegated': 1, 'unknown': 1})
+            self.assertEqual(result['threads'][1]['role'], 'child')
+            self.assertEqual(result['threads'][1]['kind'], 'guardian')
+            self.assertEqual(result['known_usage']['input_tokens'], 20)
+            (base / 'main').write_text((base / 'main').read_text().replace(
+                '"vscode"', '{"subagent": {"other": "guardian"}}'))
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 2)
+
     def test_partial_turn_only_affects_its_selected_entry(self):
         work = ROOT / ".work"
         work.mkdir(exist_ok=True)

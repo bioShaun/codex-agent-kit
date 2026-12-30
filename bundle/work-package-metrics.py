@@ -76,6 +76,23 @@ def token_counts(usage):
     return dict(zip(COUNTS, (inp, cached, inp - cached, out)))
 
 
+def thread_kind(meta):
+    source = meta.get('source')
+    sub = source.get('subagent') if isinstance(source, dict) else None
+    guardian = ((isinstance(sub, dict) and sub.get('other') == 'guardian')
+                or meta.get('thread_source') == 'guardian_review')
+    spawned = isinstance(sub, dict) and isinstance(sub.get('thread_spawn'), dict)
+    require(not (guardian and spawned), 'contradictory guardian and thread_spawn markers')
+    if guardian:
+        return 'guardian'
+    if spawned:
+        return 'delegated'
+    if (not meta.get('parent_thread_id') and sub is None
+            and (meta.get('thread_source') == 'user' or source in ('vscode', 'cli'))):
+        return 'root'
+    return 'unknown'
+
+
 def read_rollout(path, selected):
     require(path.is_file(), f"rollout missing: {path}")
     require(path.stat().st_size <= MAX_ROLLOUT_BYTES, f"rollout exceeds {MAX_ROLLOUT_BYTES} bytes: {path}")
@@ -93,6 +110,7 @@ def read_rollout(path, selected):
                 ident = text(payload.get("id"), "session_meta.id")
                 require(identity is None, f"multiple session_meta events in {path}")
                 identity = ident
+                category = thread_kind(payload)
                 marker = payload.get("parent_thread_id")
                 source = payload.get("source")
                 spawn = (source.get("subagent", {}).get("thread_spawn", {})
@@ -106,9 +124,14 @@ def read_rollout(path, selected):
                         f"contradictory parent markers in {path}")
                 require(marker != identity and source_parent != identity, "thread cannot parent itself")
                 parent_id = marker or source_parent
-                provenance = ("child" if marker or source_parent else
-                              "root" if "parent_thread_id" in payload and isinstance(source, str) else
-                              "unknown")
+                if parent_id:
+                    provenance = "child"
+                elif category in ("guardian", "delegated"):
+                    provenance = "unknown"  # Kind is known, link to the selected root is not.
+                elif category == "root" or ("parent_thread_id" in payload and isinstance(source, str)):
+                    provenance = "root"
+                else:
+                    provenance = "unknown"
             if kind not in ("event_msg", "turn_context", "token_usage_record"):
                 continue
             require(isinstance(payload, dict), f"invalid payload in {path}:{number}")
@@ -158,7 +181,7 @@ def read_rollout(path, selected):
                 f"usage response before turn start: {response}")
         require(turn not in completes or when <= completes[turn],
                 f"usage response after turn complete: {response}")
-    return identity, provenance, parent_id, starts, completes, records, usage_times, contexts, foreign_usage
+    return identity, provenance, parent_id, starts, completes, records, usage_times, contexts, foreign_usage, category
 
 
 def sum_counts(items):
@@ -190,6 +213,7 @@ def run(spec_path):
     rows, seen, all_records, roles, parents = [], set(), {}, {}, {}
     foreign_total = 0
     unknown_provenance = []
+    kinds = {}
     for entry in threads:
         require(isinstance(entry, dict), "thread entry must be an object")
         role = entry.get("role")
@@ -199,7 +223,12 @@ def run(spec_path):
         require(isinstance(turns, list) and 1 <= len(turns) <= MAX_TURNS, "turn_ids must be a nonempty bounded array")
         require(all(isinstance(t, str) and t.strip() for t in turns), "invalid turn_id")
         require(len(set(turns)) == len(turns), "duplicate turn selection")
-        identity, provenance, parent_id, starts, completes, records, usage_times, contexts, foreign_usage = read_rollout(path, set(turns))
+        (identity, provenance, parent_id, starts, completes, records,
+         usage_times, contexts, foreign_usage, category) = read_rollout(path, set(turns))
+        require(role != 'root' or category not in ('guardian', 'delegated'),
+                f'cannot declare {category} as root: {identity}')
+        require(kinds.setdefault(identity, category) == category,
+                f'contradictory thread kinds for {identity}')
         foreign_total += foreign_usage
         require(provenance == "unknown" or provenance == role,
                 f"role {role} contradicts source provenance {provenance}: {identity}")
@@ -253,8 +282,10 @@ def run(spec_path):
         by_turn[(identity, turn)].append((model or "<unknown>", counts))
     missing, incomplete, no_usage, unknown_model = [], [], [], []
     grouped = defaultdict(list)
+    by_kind = defaultdict(list)
     thread_outputs = []
     for row in rows:
+        category = kinds[row['thread_id']]
         known = []
         complete_usage = True
         by_model = defaultdict(list)
@@ -272,11 +303,12 @@ def run(spec_path):
             for model, counts in usage:
                 known.append(counts)
                 grouped[(row["role"], model)].append(counts)
+                by_kind[category].append(counts)
                 by_model[model].append(counts)
                 if model == "<unknown>" and label not in unknown_model:
                     unknown_model.append(label)
         known_total = sum_counts(known)
-        thread_outputs.append({"thread_id": row["thread_id"], "role": row["role"],
+        thread_outputs.append({"thread_id": row["thread_id"], "role": row["role"], "kind": category,
                                "parent_thread_id": row["parent_thread_id"],
                                "selected_turns": len(row["turn_ids"]),
                                "by_model": [{"model": model, "known_usage": sum_counts(counts),
@@ -296,7 +328,9 @@ def run(spec_path):
                    "routing_notes_declared": spec.get("routing_notes"),
                    "started_at": start.isoformat(), "finished_at": finish.isoformat() if finish else None,
                    "elapsed_seconds": (finish - start).total_seconds() if finish else None,
-                   "threads": thread_outputs,
+                    "threads": thread_outputs,
+                   "by_thread_kind": [{"kind": kind, "known_usage": sum_counts(counts),
+                                       "responses": len(counts)} for kind, counts in sorted(by_kind.items())],
                    "by_role_model": [{"role": role, "model": model, "known_usage": sum_counts(counts),
                                       "responses": len(counts)} for (role, model), counts in sorted(grouped.items())],
                    "known_usage": total,

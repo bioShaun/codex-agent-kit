@@ -52,6 +52,7 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
             "scope_id": f"scope-{kind}",
             "isolation_requirement": "ordinary",
             "instructions_file": "instructions.md",
+            "user_check": {"internal_reason": "contract fixture, no end user output"},
             "files": ["instructions.md"],
             "required_files": ["instructions.md"],
         }
@@ -73,6 +74,282 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
         )
         self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
         return package
+
+    def test_incremental_focus_requires_ordinary_code_correction_and_baseline(self):
+        for kind in ('code', 'final'):
+            first = self.prepare_package(kind)
+            src = self.root / f'spec-{kind}' / 'spec.json'
+            original = json.loads(src.read_text())
+            (src.parent / 'prior.md').write_text('Earlier findings and closure evidence')
+            for mode in ('baseline_only', 'no_baseline', 'both', 'strict'):
+                spec = json.loads(json.dumps(original))
+                if mode == 'strict':
+                    spec.update(isolation_requirement='strict', budget={
+                        'timeout_seconds': 300, 'review_seconds': 210, 'reason': 'isolation fixture'})
+                if mode != 'baseline_only':
+                    spec.update(prior_returns=1, prior_findings_file='prior.md')
+                    for key in ('files', 'required_files'):
+                        spec[key].append('prior.md')
+                if mode != 'no_baseline':
+                    spec['baseline_manifest'] = str(first / 'snapshot.json')
+                draft = src.with_name(mode + '.json')
+                draft.write_text(json.dumps(spec))
+                out = self.root / f'{kind}-{mode}'
+                run = self.workflow('prepare', '--spec', str(draft), '--output', str(out),
+                                    '--protocol-sha256', self.protocol_sha256())
+                self.assertEqual(run.returncode, 0, run.stdout)
+                prompt = json.loads((out / 'request.json').read_text())['instructions']
+                self.assertIn('non-blocking', prompt)
+                self.assertIn('hash every manifest file', prompt)
+                self.assertEqual('Incremental focus' in prompt, kind == 'code' and mode == 'both')
+                self.assertEqual(self.workflow('check', str(out)).returncode, 0)
+
+    def test_return_checkpoints_and_neutral_request(self):
+        first = self.prepare_package('code')
+        path = self.root / 'spec-code' / 'spec.json'
+        spec = json.loads(path.read_text())
+        token = self.protocol_sha256()
+
+        def receive(package, verdict):
+            result = self.root / 'result.txt'
+            result.write_text(f'{verdict} (code)\nreason: example\n')
+            run = self.workflow('receive', str(package), '--result', str(result), '--validation', 'PASS',
+                                '--evidence', 'validation.log', '--state-output', str(self.root / 'state.json'))
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertEqual(set(json.loads((self.root / 'state.json').read_text())), STATE_FIELDS)
+            return json.loads(run.stdout)
+
+        self.assertEqual(receive(first, 'REQUEST_CHANGES').get('prior_returns'), 1)
+        spec['prior_findings_file'] = 'prior.md'
+        (path.parent / 'prior.md').write_text('Prior issue and evidence')
+        for key in ('files', 'required_files'):
+            spec[key].append('prior.md')
+
+        def prepare(n, decision, error=None):
+            src = path.parent / f'round-{n}.json'
+            target = self.root / f'round-{n}'
+            values = dict(spec)
+            if n is not None:
+                values['prior_returns'] = n
+            if decision is not None:
+                values['reassessment'] = decision
+            src.write_text(json.dumps(values))
+            run = self.workflow('prepare', '--spec', str(src), '--output', str(target), '--protocol-sha256', token)
+            if error:
+                self.assertEqual(run.returncode, 2, run.stdout)
+                self.assertIn(error, json.loads(run.stdout)['contract_error'])
+                self.assertFalse(target.exists())
+            else:
+                self.assertEqual(run.returncode, 0, run.stdout)
+                self.assertNotIn('root-private', (target / 'request.json').read_text() + (target / 'brief.md').read_text())
+            return target
+
+        for invalid in (None, True, -1, '2'):
+            prepare(invalid, None, 'prior_returns')
+        for n in (0, 1, 2):
+            result = receive(prepare(n, None), 'REQUEST_CHANGES')
+            self.assertEqual(result['prior_returns'], n + 1)
+            self.assertIn(('入口', '目标', '收敛')[n], result['next_action'])
+        prepare(3, None, 'reassessment')
+        decision = dict(goal='root-private', remaining='export', reason='required bug', stop_when=' ')
+        prepare(3, decision, 'stop_when')
+        decision['stop_when'] = 'regression passes or one more failure'
+        self.assertNotIn('next_action', receive(prepare(3, decision), 'PASS'))
+        prepare(4, decision, 'previous_stop')
+        decision['previous_stop'] = 'New input format; previous regression still passes.'
+        self.assertIn('方案', receive(prepare(4, decision), 'REQUEST_CHANGES')['next_action'])
+        prepare(5, decision, 'strategy')
+        decision['strategy'] = 'replace parser after comparing scope'
+        result = receive(prepare(6, decision), 'BLOCKED')
+        self.assertEqual(result['prior_returns'], 6)
+        self.assertNotIn('next_action', result)
+
+    def test_repair_routing_uses_failed_fixes_not_total_reviews(self):
+        for owner, count, extra, expected in (
+            ('worker', '1', [], 'retry'), ('worker', '2', [], 'root_takeover'),
+            ('root', '2', [], 'replan'), ('worker', '0', ['--stop-triggered'], 'replan'),
+            ('worker', '0', ['--stalled-reviews', '2'], 'check_outcome'),
+            ('worker', '1', ['--unresolved-previews', '2'], 'replan'),
+            ('worker', '2', ['--unresolved-previews', '2'], 'replan'),
+            ('worker', '2', ['--stalled-reviews', '2'], 'root_takeover'),
+            ('worker', '0', ['--stalled-reviews', '1', '--unresolved-previews', '1'], 'retry'),
+        ):
+            run = self.workflow('route', '--owner', owner, '--failed-fixes', count, *extra)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertEqual(json.loads(run.stdout)['action'], expected)
+            self.assertEqual(json.loads(run.stdout)['retry_allowed'], expected == 'retry')
+        for key in ('--failed-fixes', '--unresolved-previews', '--stalled-reviews'):
+            self.assertEqual(self.workflow('route', '--owner', 'worker', '--failed-fixes', '0', key, '-1').returncode, 2)
+
+    def test_goal_history_counts_batches_across_fields_and_ignores_other_goals(self):
+        path = self.root / 'history.json'
+        rows = []
+        def add(goal, batch, status, evidence, owner='worker'):
+            rows.append(dict(goal=goal, batch=batch, status=status, owner=owner, evidence=evidence))
+        def route():
+            path.write_text(json.dumps({'goal_history': rows}))
+            return self.workflow('route', '--history', str(path))
+        add('language', 'base', 'initial', 'missing translation')
+        add('language', 'one', 'failed', 'main sheet now ok, appendix still wrong')
+        add('style', 'one', 'failed', 'highlight missing')
+        self.assertEqual(json.loads(route().stdout)['action'], 'retry')
+        add('language', 'two', 'failed', 'status still wrong')
+        result = json.loads(route().stdout)
+        self.assertEqual(result['action'], 'root_takeover')
+        self.assertEqual(result['goals']['language']['failed_fixes'], 2)
+        self.assertEqual(result['goals']['style']['failed_fixes'], 1)
+        add('language', 'two', 'failed', 'same batch, different sheet')
+        self.assertIn('duplicate', json.loads(route().stdout)['contract_error'])
+        rows.pop()
+        add('language', 'three', 'passed', 'wrong owner', 'worker')
+        self.assertIn('root_takeover', json.loads(route().stdout)['contract_error'])
+        rows.pop()
+        add('language', 'three', 'failed', 'bool case', 'root')
+        self.assertEqual(json.loads(route().stdout)['goals']['language']['failed_fixes'], 1)
+        add('language', 'four', 'failed', 'legacy input', 'root')
+        self.assertEqual(json.loads(route().stdout)['action'], 'replan')
+        add('language', 'five', 'replanned', 'unify translation map', 'root')
+        add('language', 'six', 'passed', 'all tabs and both directions pass', 'root')
+        self.assertEqual(json.loads(route().stdout)['goals']['language']['failed_fixes'], 0)
+        self.assertEqual(json.loads(route().stdout)['goals']['language']['total_failures'], 4)
+        self.assertEqual(self.workflow('route', '--history', str(path), '--owner', 'worker', '--failed-fixes', '0').returncode, 2)
+
+    def test_user_check_requires_bound_evidence_and_stays_out_of_review_instructions(self):
+        base = self.prepare_package('code')
+        path = self.root / 'spec-code' / 'case.json'
+        spec = json.loads(path.with_name('spec.json').read_text())
+        del spec['user_check']
+        path.with_name('case.log').write_text('sample output')
+        target = self.root / 'case'
+        def prepare():
+            path.write_text(json.dumps(spec))
+            return self.workflow('prepare', '--spec', str(path), '--output', str(target),
+                                 '--protocol-sha256', self.protocol_sha256())
+        spec['files'].append('case.log')
+        self.assertIn('user_check', json.loads(prepare().stdout)['contract_error'])
+        spec['user_check'] = dict(scenario='viewer opens summary', observed='root-private', evidence='case.log')
+        self.assertIn('contrast', json.loads(prepare().stdout)['contract_error'])
+        spec['user_check']['contrast'] = 'missing information and zero results have different labels'
+        self.assertIn('user_check.evidence', json.loads(prepare().stdout)['contract_error'])
+        spec['required_files'].append('case.log')
+        spec['user_check']['observed'] = ' '
+        self.assertIn('observed', json.loads(prepare().stdout)['contract_error'])
+        spec['user_check']['observed'] = 'root-private'
+        self.assertEqual(prepare().returncode, 0)
+        self.assertNotIn('root-private', (target / 'request.json').read_text())
+        self.assertTrue(json.loads(self.workflow('check', str(target)).stdout)['ready'])
+        spec.update(prior_returns=2, prior_findings_file='case.log')
+        target = self.root / 'corrected'
+        self.assertIn('goal_history', json.loads(prepare().stdout)['contract_error'])
+        spec['goal_history'] = [dict(goal='labels', batch=str(i), status='failed', owner='worker',
+                                     evidence='value missing') for i in range(2)]
+        self.assertIn('root_takeover', json.loads(prepare().stdout)['contract_error'])
+        spec['goal_history'].append(dict(goal='labels', batch='fix', status='passed', owner='root',
+                                         evidence='all labels checked'))
+        self.assertEqual(prepare().returncode, 0)
+
+    def test_blocked_preview_never_qualifies_for_final(self):
+        self.prepare_package('final')
+        path = self.root / 'spec-final' / 'spec.json'
+        spec = json.loads(path.read_text())
+        spec['user_check'] = {'blocked': 'browser unavailable'}
+        for kind, code in [('final', 2), ('code', 0)]:
+            spec['review_kind'] = kind
+            path.write_text(json.dumps(spec))
+            run = self.workflow('prepare', '--spec', str(path), '--output', str(self.root / kind),
+                                '--protocol-sha256', self.protocol_sha256())
+            self.assertEqual(run.returncode, code, run.stdout)
+            if kind == 'final':
+                self.assertIn('blocked', json.loads(run.stdout)['contract_error'])
+
+    def test_user_evidence_drift_blocks_final_even_after_reviewer_pass(self):
+        self.prepare_package('final')
+        path = self.root / 'spec-final' / 'trial.json'
+        spec = json.loads(path.with_name('spec.json').read_text())
+        evidence = path.with_name('trial.txt')
+        spec['user_check'] = dict(scenario='Compare blank lists A and B', observed='A: empty; B: filtered',
+                                  contrast='No input vs all excluded', evidence=evidence.name)
+        for key in ('files', 'required_files'):
+            spec[key].append(evidence.name)
+        path.write_text(json.dumps(spec))
+        package = self.root / 'trial'
+        prepare = ('prepare', '--spec', str(path), '--output', str(package), '--protocol-sha256', self.protocol_sha256())
+        evidence.write_text('')
+        self.assertIn('nonempty file', json.loads(self.workflow(*prepare).stdout)['contract_error'])
+        evidence.write_text('A: 0 original, B: 3 of 3 excluded')
+        self.assertIn('delivery', json.loads(self.workflow(*prepare).stdout)['contract_error'])
+        spec['delivery'] = dict(kind='service', entry='viewer', expected_version='v3', observed_version='v2',
+                                observed='opened viewer', evidence=evidence.name)
+        path.write_text(json.dumps(spec))
+        self.assertIn('version mismatch', json.loads(self.workflow(*prepare).stdout)['contract_error'])
+        spec['delivery']['observed_version'] = 'v3'
+        spec['goal_history'] = [dict(goal='meaning', owner='worker', batch='one', status='failed', evidence='ambiguous')]
+        path.write_text(json.dumps(spec))
+        self.assertIn('unresolved', json.loads(self.workflow(*prepare).stdout)['contract_error'])
+        spec['goal_history'].append(dict(goal='meaning', owner='worker', batch='two', status='passed', evidence='trial.txt'))
+        path.write_text(json.dumps(spec))
+        self.assertEqual(self.workflow(*prepare).returncode, 0)
+        evidence.write_text('A: unknown, B: 3 of 3 excluded')
+        verdict = self.root / 'review.txt'
+        verdict.write_text('PASS (final)\n')
+        state = self.root / 'accept.json'
+        result = self.workflow('receive', str(package), '--result', str(verdict), '--validation', 'PASS',
+                               '--evidence', str(evidence), '--state-output', str(state), '--accept-final')
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn('drift', json.loads(result.stdout)['contract_error'])
+        self.assertEqual(json.loads(state.read_text())['final_acceptance'], 'BLOCKED')
+
+    def test_verify_actual_delivery_after_release(self):
+        import hashlib
+        self.prepare_package('final')
+        src = self.root / 'spec-final'
+        path = src / 'release.json'
+        spec = json.loads((src / 'spec.json').read_text())
+        spec['user_check'] = dict(scenario='open report', observed='new label', contrast='old label', evidence='validation.log')
+        spec['delivery'] = dict(kind='file', entry='customer.zip', expected_version=hashlib.sha256(b'new').hexdigest(), pending=True)
+        path.write_text(json.dumps(spec))
+        package = self.root / 'release'
+        run = self.workflow('prepare', '--spec', str(path), '--output', str(package), '--protocol-sha256', self.protocol_sha256())
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertEqual(json.loads(self.workflow('check', str(package)).stdout)['delivery_status'], 'pending')
+        verdict = self.root / 'review.txt'
+        verdict.write_text('PASS (final)\n')
+        result = self.workflow('receive', str(package), '--result', str(verdict), '--validation', 'PASS',
+                               '--evidence', str(src / 'validation.log'), '--state-output', str(self.root / 'state.json'),
+                               '--accept-final')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(json.loads(result.stdout)['delivery_status'], 'pending')
+        record = self.root / 'opened.txt'
+        record.write_text('opened archive and checked new label')
+        args = ('verify-delivery', str(package), '--evidence', str(record))
+        (src / 'customer.zip').write_bytes(b'old')
+        self.assertIn('version mismatch', json.loads(self.workflow(*args).stdout)['contract_error'])
+        (src / 'customer.zip').write_bytes(b'new')
+        self.assertEqual(json.loads(self.workflow(*args).stdout)['delivery_status'], 'matched')
+        self.assertEqual(self.workflow(*args, '--observed-version', 'new').returncode, 2)
+
+    def test_delivered_file_is_rechecked_on_receive(self):
+        import hashlib
+        self.prepare_package('final')
+        src = self.root / 'spec-final'
+        path = src / 'live.json'
+        spec = json.loads((src / 'spec.json').read_text())
+        spec['user_check'] = dict(scenario='open report', observed='updated', contrast='old', evidence='validation.log')
+        spec['delivery'] = dict(kind='file', entry='live.html', expected_version=hashlib.sha256(b'new').hexdigest(),
+                                observed='updated', evidence='validation.log')
+        (src / 'live.html').write_bytes(b'new')
+        path.write_text(json.dumps(spec))
+        package = self.root / 'live'
+        prepare = ('prepare', '--spec', str(path), '--output', str(package), '--protocol-sha256', self.protocol_sha256())
+        self.assertEqual(json.loads(self.workflow(*prepare).stdout)['delivery_status'], 'matched')
+        (src / 'live.html').write_bytes(b'old')
+        verdict = self.root / 'review.txt'
+        verdict.write_text('PASS (final)\n')
+        state = self.root / 'state.json'
+        run = self.workflow('receive', str(package), '--result', str(verdict), '--validation', 'PASS',
+                            '--evidence', str(src / 'validation.log'), '--state-output', str(state), '--accept-final')
+        self.assertIn('version mismatch', json.loads(run.stdout)['contract_error'])
+        self.assertEqual(json.loads(state.read_text())['final_acceptance'], 'BLOCKED')
 
     def test_blank_instructions_cannot_be_replaced_by_generated_package_notes(self):
         package = self.prepare_package("code")

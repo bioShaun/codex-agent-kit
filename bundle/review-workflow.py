@@ -250,6 +250,184 @@ def validate_budget(value: Any, strict: bool) -> dict[str, Any] | None:
     return dict(value)
 
 
+def repair_route(owner: str, failed_fixes: int, stop_triggered: bool,
+                 unresolved_previews: int, stalled_reviews: int) -> dict[str, Any]:
+    if min(failed_fixes, unresolved_previews, stalled_reviews) < 0:
+        raise WorkflowError('repair, preview and review counts must be nonnegative')
+    if stop_triggered or unresolved_previews >= 2 or (owner == 'root' and failed_fixes >= 2):
+        action = 'replan'
+    elif failed_fixes >= 2:
+        action = 'root_takeover'
+    elif stalled_reviews >= 2:
+        action = 'check_outcome'
+    else:
+        action = 'retry'
+    return {'action': action, 'retry_allowed': action == 'retry', 'host_enforcement': False}
+
+
+def required_text(record, key, label):
+    value = record.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise WorkflowError(f'{label}.{key} must be nonempty text')
+    return value.strip()
+
+
+def goal_route(spec, *, stop=False, previews=0, stalled=0):
+    """Replay one result per goal and repair batch, irrespective of file or thread."""
+    rows = spec.get('goal_history') if isinstance(spec, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise WorkflowError('goal_history must be a nonempty array of repair outcomes')
+    seen, goals = set(), {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise WorkflowError('invalid goal_history row')
+        goal, batch, owner, status, _ = (required_text(row, k, 'goal_history')
+                                        for k in ('goal', 'batch', 'owner', 'status', 'evidence'))
+        if (goal, batch) in seen:
+            raise WorkflowError('duplicate goal_history batch for the same goal')
+        seen.add((goal, batch))
+        if owner not in ('root', 'worker') or status not in ('initial', 'failed', 'passed', 'replanned'):
+            raise WorkflowError('invalid goal_history owner or status')
+        if status == 'initial' and goal in goals:
+            raise WorkflowError('initial cannot reset goal_history')
+        state = goals.setdefault(goal, dict(failed_fixes=0, total_failures=0, action='retry'))
+        if status == 'replanned' and owner != 'root':
+            raise WorkflowError('only root may replan')
+        if state['action'] == 'replan' and status != 'replanned':
+            raise WorkflowError('replan required before another repair')
+        if state['action'] == 'root_takeover' and owner != 'root':
+            raise WorkflowError('root_takeover required before another repair')
+        if status == 'failed':
+            if state['action'] == 'root_takeover':
+                state['failed_fixes'] = 0
+            state['failed_fixes'] += 1
+            state['total_failures'] += 1
+        else:
+            state['failed_fixes'] = 0
+        state['status'] = status
+        state['action'] = repair_route(owner, state['failed_fixes'], False, 0, 0)['action']
+    result = repair_route('root', 0, stop, previews, stalled)
+    priority = ['retry', 'check_outcome', 'root_takeover', 'replan']
+    action = max([result['action']] + [s['action'] for s in goals.values()], key=priority.index)
+    return dict(result, action=action, retry_allowed=action == 'retry', goals=goals)
+
+
+def match_delivery(record, base, version=None):
+    expected = required_text(record, 'expected_version', 'delivery')
+    if record['kind'] == 'file':
+        if version is not None:
+            raise WorkflowError('file delivery uses actual bytes, not a supplied version')
+        version = file_hash(resolve_input(record['entry'], base, 'delivery.entry'), 'delivery entry')
+    if version != expected:
+        raise WorkflowError('delivery version mismatch: reopen the actual user entry')
+
+
+def delivery_status(spec, base, files, required):
+    if spec['review_kind'] != 'final' or 'internal_reason' in spec['user_check']:
+        if 'delivery' in spec:
+            raise WorkflowError('delivery only applies to user-facing final reviews')
+        return 'not_applicable'
+    record = spec.get('delivery')
+    if not isinstance(record, dict) or record.get('kind') not in ('file', 'service'):
+        raise WorkflowError('delivery required: kind (file/service), entry, expected_version; see review.md')
+    required_text(record, 'entry', 'delivery')
+    expected = required_text(record, 'expected_version', 'delivery')
+    if record['kind'] == 'file' and (len(expected) != 64 or any(ch not in '0123456789abcdef' for ch in expected)):
+        raise WorkflowError('file delivery.expected_version must be a lowercase SHA256')
+    if record.get('pending') is True:
+        if set(record) != {'kind', 'entry', 'expected_version', 'pending'}:
+            raise WorkflowError('pending delivery cannot claim observations')
+        return 'pending'
+    required_text(record, 'observed', 'delivery')
+    proof = resolve_input(record.get('evidence'), base, 'delivery.evidence')
+    if not member(proof, files) or not member(proof, required) or not proof.is_file() or not proof.stat().st_size:
+        raise WorkflowError('delivery.evidence must be nonempty and frozen in files and required_files')
+    match_delivery(record, base, record.get('observed_version'))
+    return 'matched'
+
+
+def verify_delivery(args):
+    package = canonical_path(args.package)
+    # A release may move staged inputs. Recheck the frozen controls, not the old staging tree.
+    request = trusted_request(package)
+    spec = load_json_bytes(regular_bytes(package / 'spec.json', 'saved spec'), 'saved spec')
+    workflow = load_json_bytes(regular_bytes(package / 'workflow.json', 'workflow'), 'workflow')
+    if request['review_kind'] != 'final' or 'delivery' not in spec:
+        raise WorkflowError('expected a user-facing final package')
+    proof = Path(args.evidence)
+    if not proof.is_file() or not proof.stat().st_size:
+        raise WorkflowError('reopen the entry and supply nonempty evidence')
+    match_delivery(spec['delivery'], Path(workflow['source_spec_path']).parent, args.observed_version)
+    return dict(delivery_status='matched', snapshot_id=request['snapshot_id'], acceptance_proof=False,
+                evidence_sha256=file_hash(proof, 'delivery evidence'), kind=spec['delivery']['kind'])
+
+
+def check_user_evidence(spec: dict[str, Any], base: Path, files: list[Path],
+                        required: list[Path]) -> None:
+    check = spec.get('user_check')
+    if not isinstance(check, dict):
+        raise WorkflowError('user_check required: scenario, observed, contrast, evidence; see review.md')
+    for exception in ('internal_reason', 'blocked'):
+        if exception not in check:
+            continue
+        if len(check) != 1 or not isinstance(check[exception], str) or not check[exception].strip():
+            raise WorkflowError(f'user_check.{exception} requires a standalone nonempty reason')
+        if exception == 'blocked' and spec['review_kind'] != 'code':
+            raise WorkflowError('blocked user check permits code review only')
+        return
+    for key in ('scenario', 'observed', 'contrast'):
+        if not isinstance(check.get(key), str) or not check[key].strip():
+            raise WorkflowError(f'user_check.{key} must be nonempty text')
+    path = resolve_input(check.get('evidence'), base, 'user_check.evidence')
+    if not member(path, files) or not member(path, required):
+        raise WorkflowError('user_check.evidence must be in files and required_files')
+    if not path.is_file() or not path.stat().st_size:
+        raise WorkflowError('user_check.evidence must be a nonempty file')
+
+
+def prior_returns(spec: dict[str, Any]) -> int:
+    # Root supplies the history: package names and scope IDs are not stable across repairs.
+    count = spec.get('prior_returns', None if 'prior_findings_file' in spec else 0)
+    if type(count) is not int or count < 0:
+        raise WorkflowError('prior_returns must be a nonnegative integer; use the last receive count')
+    if count and 'prior_findings_file' not in spec:
+        raise WorkflowError('corrections require prior_findings_file')
+    user_check = spec.get('user_check')
+    if 'goal_history' in spec or (count >= 2 and isinstance(user_check, dict) and 'internal_reason' not in user_check):
+        route = goal_route(spec)
+        if not route['retry_allowed']:
+            raise WorkflowError(f"goal_history: {route['action']} required before review")
+        if spec['review_kind'] == 'final' and any(g['status'] != 'passed' for g in route['goals'].values()):
+            raise WorkflowError('goal_history: unresolved goals require verified closure before final review')
+    if count >= 3 or 'reassessment' in spec:
+        decision = spec.get('reassessment')
+        if not isinstance(decision, dict):
+            raise WorkflowError('reassessment required before another correction: goal, remaining, reason, stop_when')
+        fields = ['goal', 'remaining', 'reason', 'stop_when']
+        if count >= 4:
+            fields.append('previous_stop')
+        if count >= 5:
+            fields.append('strategy')
+        for field in fields:
+            if not isinstance(decision.get(field), str) or not decision[field].strip():
+                raise WorkflowError(f'reassessment.{field} must be nonempty text')
+    return count
+
+
+def correction_action(count: int) -> str:
+    if count == 1:
+        return '修复前核对共用入口、相邻输入和回归场景。'
+    if count == 2:
+        return '按用户目标汇总跨字段修正。同一批只计一次，先运行 route --history 草稿.json 判断是否停派。'
+    action = '先重评整体目标、剩余任务和继续收益，写明收敛或暂停条件（reassessment: goal, remaining, reason, stop_when）。'
+    action += '按用户目标跨字段累计，运行 route --history 草稿.json，勿用总退回数。'
+    if count >= 4:
+        action += '先核对上轮停止条件，记录 previous_stop。'
+    if count >= 5:
+        action += '比较替代方案、拆分与验收范围，补充 strategy。'
+    return action
+
+
 def prepare(args: argparse.Namespace) -> dict[str, Any]:
     revisions = current_revisions()
     if args.protocol_sha256 != revisions["protocol_sha256"]:
@@ -260,7 +438,8 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise WorkflowError("spec must be a JSON object")
     allowed = {"review_kind", "scope_id", "isolation_requirement", "instructions_file", "files",
-               "required_files", "baseline_manifest", "prior_findings_file", "validation_evidence", "budget"}
+               "required_files", "baseline_manifest", "prior_findings_file", "validation_evidence", "budget",
+               "prior_returns", "reassessment", "user_check", "delivery", "goal_history"}
     unknown = set(value) - allowed
     if unknown:
         raise WorkflowError("unknown spec fields: " + ", ".join(sorted(unknown)))
@@ -276,9 +455,12 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
     if isolation not in {"ordinary", "strict"}:
         raise WorkflowError("isolation_requirement must be ordinary or strict")
     budget = validate_budget(value.get("budget"), isolation == "strict")
+    returns = prior_returns(value)
     base = spec_path.parent
     files = path_list(value["files"], base, "files")
     required = path_list(value["required_files"], base, "required_files")
+    check_user_evidence(value, base, files, required)
+    delivery = delivery_status(value, base, files, required)
     instructions = resolve_input(value["instructions_file"], base, "instructions_file")
     file_paths = {os.path.realpath(path) for path in files}
     required_paths = {os.path.realpath(path) for path in required}
@@ -369,6 +551,20 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
             "\nReview brief: " + str(final_brief) +
             "\nScope is limited to the explicit frozen manifest and required_files. Baseline diff is navigation only; hash every manifest file."
         )
+        appendix += (
+            "\nRequest changes for verified regressions, unmet requirements or violated invariants,"
+            " including material safety or data risks in scope. Unrelated legacy issues and optional"
+            " improvements are non-blocking. Missing required evidence is BLOCKED."
+        )
+        if kind == 'code' and isolation == 'ordinary' and returns and baseline_files:
+            appendix += (
+                f"\nIncremental focus (only after confirming the same scope, stable interfaces and data"
+                f" boundaries, and applicable prior coverage): read {prior}. Check open findings, all"
+                " changes including removals, affected paths, regressions and unfinished checks."
+                " Verify unchanged evidence still applies. If uncertain, review the full assigned scope."
+            )
+        else:
+            appendix += "\nReview the full assigned scope and all required checks for this review kind."
         if budget:
             appendix += f"\nBudget: total {budget['timeout_seconds']} seconds; reviewer advisory {budget['review_seconds']} seconds; reason: {budget['reason']}."
         appendix += "\nSend this unchanged request to the original neutral review instructions; do not add verdict proposals or current gate outcomes."
@@ -409,7 +605,7 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    return {"prepared": True, "package": str(output), "request_path": str(output / "request.json"),
+    return {"prepared": True, "delivery_status": delivery, "package": str(output), "request_path": str(output / "request.json"),
             "snapshot_id": snapshot_id, "budget": budget, "limitations": [LIMITATION]}
 
 
@@ -468,6 +664,8 @@ def check_package(package: Path) -> dict[str, Any]:
     instructions = resolve_input(frozen_spec.get("instructions_file"), spec_base, "instructions_file")
     expected_files = path_list(frozen_spec.get("files"), spec_base, "files")
     expected_required = path_list(frozen_spec.get("required_files"), spec_base, "required_files")
+    check_user_evidence(frozen_spec, spec_base, expected_files, expected_required)
+    delivery = delivery_status(frozen_spec, spec_base, expected_files, expected_required)
     if not member(instructions, expected_files):
         expected_files.append(instructions)
     if not member(instructions, expected_required):
@@ -494,6 +692,7 @@ def check_package(package: Path) -> dict[str, Any]:
     elif workflow.get("baseline_manifest_sha256") is not None:
         raise WorkflowError("workflow has a baseline hash without a saved baseline")
     return {"ready": True, "schema_valid": True, "request_path": str(request_path), "budget": budget,
+            "prior_returns": prior_returns(frozen_spec), "delivery_status": delivery,
             "scope_id": request["scope_id"], "snapshot_id": request["snapshot_id"],
             "review_kind": request["review_kind"], "acceptance_proof": False, "limitations": [LIMITATION]}
 
@@ -664,10 +863,17 @@ def receive(args: argparse.Namespace) -> dict[str, Any]:
         candidate.write_bytes(json_bytes(state))
         load_contract().validate_state(request, parsed, str(candidate))
         atomic_state(state_path, state)
+        progress = {"prior_returns": checked["prior_returns"], "delivery_status": checked['delivery_status']}
+        if checked['delivery_status'] == 'pending':
+            progress['delivery_reminder'] = '仅发布前验收。授权发布后运行 verify-delivery 并回读实际入口。'
+        if parsed["review_verdict"] == "REQUEST_CHANGES":
+            progress["prior_returns"] += 1
+            progress["next_action"] = correction_action(progress["prior_returns"])
+        metadata.update(progress)
         metadata.update({"request_path": str(request_path), "state_output": str(state_path),
                          "state_sha256": sha_bytes(json_bytes(state)), "contract_error": None})
         (receipt / "receipt.json").write_bytes(json_bytes(metadata))
-        return {"received": True, "state_output": str(state_path), "receipt": str(receipt),
+        return {**progress, "received": True, "state_output": str(state_path), "receipt": str(receipt),
                 "final_acceptance": final_acceptance, "acceptance_proof": False, "limitations": [LIMITATION]}
     except Exception as exc:
         metadata["contract_error"] = str(exc)
@@ -703,6 +909,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = Parser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
+    p = commands.add_parser('route', help='Check repair routing before retrying one failed acceptance condition')
+    p.add_argument('--owner', choices=('worker', 'root'))
+    p.add_argument('--failed-fixes', type=int)
+    p.add_argument('--history', help='Draft spec containing goal_history')
+    p.add_argument('--unresolved-previews', type=int, default=0, help='Consecutive usable versions missing the same user goal')
+    p.add_argument('--stalled-reviews', type=int, default=0, help='Consecutive corrections without progress on an unmet user goal')
+    p.add_argument('--stop-triggered', action='store_true')
+    p = commands.add_parser('verify-delivery', help='Compare the user entry to a frozen release target')
+    p.add_argument('package'); p.add_argument('--evidence', required=True); p.add_argument('--observed-version')
     p = commands.add_parser("prepare")
     p.add_argument("--spec", required=True); p.add_argument("--output", required=True); p.add_argument("--protocol-sha256", required=True)
     p = commands.add_parser("check"); p.add_argument("package")
@@ -715,6 +930,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             revisions = current_revisions()
             output = {**revisions, "refresh_requirement": "Read the planner entry and task-relevant protocol modules, then pass this protocol_sha256 to prepare; the token detects stale callers but does not prove it was read.", "host_enforcement": False, "limitations": [LIMITATION]}
+        elif args.command == 'verify-delivery': output = verify_delivery(args)
+        elif args.command == 'route' and args.history is not None:
+            if args.owner is not None or args.failed_fixes is not None:
+                raise WorkflowError('do not override history with manual counts')
+            spec = load_json_bytes(regular_bytes(Path(args.history), 'history'), 'history')
+            output = goal_route(spec, stop=args.stop_triggered, previews=args.unresolved_previews,
+                                stalled=args.stalled_reviews)
+        elif args.command == 'route':
+            if args.owner is None or args.failed_fixes is None:
+                raise WorkflowError('route requires --history or both --owner and --failed-fixes')
+            output = repair_route(args.owner, args.failed_fixes, args.stop_triggered,
+                                  args.unresolved_previews, args.stalled_reviews)
         elif args.command == "prepare": output = prepare(args)
         elif args.command == "check": output = check_package(Path(args.package))
         else: output = receive(args)
@@ -729,7 +956,7 @@ def main(argv: list[str] | None = None) -> int:
             error["diagnostics"] = diagnostics
         print(json.dumps(error, sort_keys=True))
         return EXIT_ERROR
-    print(json.dumps(output, sort_keys=True))
+    print(json.dumps(output, sort_keys=True, ensure_ascii=False))
     return 0
 
 

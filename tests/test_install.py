@@ -86,6 +86,137 @@ trust_level = "trusted"
         self.assertEqual(p.read_bytes(), first)
         self.assertEqual((self.target / "AGENTS.md").read_text().count(installer.BEGIN), 1)
 
+    def test_delivery_scope_is_global_and_upgrades_the_delegation_only_entry(self):
+        self.target.mkdir()
+        path = self.target / "AGENTS.md"
+        original = ("Personal preferences\n\n" + installer.BEGIN + "\nold delegation\n"
+                    + installer.END + "\n\nPersonal footer\n")
+        path.write_text(original)
+        backup = self.install()
+        text = path.read_text()
+        self.assertEqual((backup / path.name).read_text(), original)
+        self.assertTrue(text.startswith("Personal preferences\n\n"))
+        self.assertTrue(text.endswith("\n\nPersonal footer\n"))
+        self.assertEqual(text.count("<!-- codex-delivery-scope:begin -->"), 1)
+        self.assertLess(text.index("<!-- codex-delivery-scope:end -->"), text.index(installer.BEGIN))
+        self.assertIn("独立于 Astra 开关", text)
+        self.assertIn("按交付项累计", text)
+        self.assertIn("两轮后", text)
+        self.assertIn("必需审查", text)
+        self.assertIsNone(self.install())
+
+    def test_delivery_scope_adopts_standalone_patch_and_protects_local_edits(self):
+        self.install()
+        path = self.target / "AGENTS.md"
+        initial = path.read_text()
+        self.assertIn("<!-- codex-delivery-scope:begin -->", initial)
+        # An older installer did not own the standalone block or record its hash.
+        state = self.target / installer.STATE
+        old_state = json.loads(state.read_text())
+        old_state.pop("delivery_scope_hashes", None)
+        state.write_text(json.dumps(old_state))
+        personal = "My rules\n\n" + initial + "My notes\n"
+        path.write_text(personal)
+        self.install()
+        self.assertEqual(path.read_text(), personal)
+        self.assertIsNone(self.install())
+        edited = personal.replace("两轮后", "三轮后")
+        path.write_text(edited)
+        with self.assertRaisesRegex(ValueError, "delivery scope"):
+            installer.plan(self.target)
+        self.assertEqual(path.read_text(), edited)
+        desired, old = installer.plan(self.target, overwrite_local=True)
+        backup = installer.apply(self.target, desired, old)
+        self.assertEqual((backup / path.name).read_text(), edited)
+        self.assertEqual(path.read_text(), personal)
+
+    def test_delivery_scope_update_preserves_personal_text_and_skip_history(self):
+        self.install()
+        path = self.target / "AGENTS.md"
+        first = path.read_bytes()
+        personal = "个人偏好\r\n".encode() + first + b"\r\nOther rules\r\n"
+        path.write_bytes(personal)
+        current = installer.delivery_scope_text()
+        update = current.replace("两轮后", "两轮复盘后")
+        with patch.object(installer, "delivery_scope_text", return_value=update):
+            desired, old = installer.plan(self.target, skip_instructions=True)
+            self.assertNotIn(path.name, desired)
+            self.assertIsNone(installer.apply(self.target, desired, old))
+            backup = self.install()
+            self.assertEqual((backup / path.name).read_bytes(), personal)
+            self.assertEqual(path.read_bytes(), personal.replace(current.encode(), update.encode()))
+            self.assertIsNone(self.install())
+
+    def test_delivery_scope_tracks_upgrades_per_instruction_file(self):
+        self.install()
+        regular = self.target / "AGENTS.md"
+        override = self.target / "AGENTS.override.md"
+        original = regular.read_text()
+        override.write_text("Personal override\n")
+        current = installer.delivery_scope_text()
+        update = current.replace("两轮后", "两轮复盘后")
+        with patch.object(installer, "delivery_scope_text", return_value=update):
+            self.install()
+            self.assertEqual(regular.read_text(), original)
+            updated_override = override.read_text()
+            self.assertTrue(updated_override.startswith("Personal override\n"))
+            self.assertIn(update, updated_override)
+            override.write_text("  \n")
+            self.install()
+            self.assertEqual(regular.read_text(), original.replace(current, update))
+            self.assertEqual(override.read_text(), "  \n")
+            override.write_text(updated_override.replace("两轮复盘后", "个人修改后"))
+            with self.assertRaisesRegex(ValueError, "delivery scope"):
+                installer.plan(self.target)
+        override.write_text(updated_override)
+        self.install()
+        self.assertEqual(override.read_text(), updated_override.replace(update, current))
+        self.assertIsNone(self.install())
+
+    def test_delivery_scope_without_both_tracked_markers_requires_reconciliation(self):
+        self.install()
+        path = self.target / "AGENTS.md"
+        manual = path.read_text().replace(installer.SCOPE_BEGIN, "").replace(
+            installer.SCOPE_END, "").replace("两轮后", "用户自定轮次后")
+        path.write_text(manual)
+        for overwrite in (False, True):
+            with self.assertRaisesRegex(ValueError, "delivery scope"):
+                installer.plan(self.target, overwrite_local=overwrite)
+        desired, _ = installer.plan(self.target, skip_instructions=True)
+        self.assertNotIn("AGENTS.md", desired)
+        self.assertEqual(path.read_text(), manual)
+
+    def test_delivery_scope_recreates_absent_or_empty_instructions(self):
+        self.install()
+        path = self.target / "AGENTS.md"
+        initial = path.read_text()
+        path.unlink()
+        self.install()
+        self.assertEqual(path.read_text(), initial)
+        override = self.target / "AGENTS.override.md"
+        override.write_text("Temporary override")
+        self.install()
+        path.write_text("  \n")
+        override.unlink()
+        self.install()
+        self.assertEqual(path.read_text().strip(), initial.strip())
+        self.assertIsNone(self.install())
+
+    def test_delivery_scope_rejects_ambiguous_markers_and_respects_skip(self):
+        self.target.mkdir()
+        path = self.target / "AGENTS.md"
+        begin = "<!-- codex-delivery-scope:begin -->"
+        end = "<!-- codex-delivery-scope:end -->"
+        for bad in (begin, end + begin, (begin + end) * 2,
+                    begin + installer.BEGIN + end + installer.END):
+            with self.subTest(bad=bad):
+                path.write_text("Personal text\n" + bad)
+                with self.assertRaisesRegex(ValueError, "instruction block"):
+                    installer.plan(self.target)
+                desired, _ = installer.plan(self.target, skip_instructions=True)
+                self.assertNotIn("AGENTS.md", desired)
+                self.assertEqual(path.read_text(), "Personal text\n" + bad)
+
     def test_uses_effective_nonempty_override_without_replacing_personal_text(self):
         self.target.mkdir()
         regular = self.target / "AGENTS.md"
@@ -96,6 +227,7 @@ trust_level = "trusted"
         self.assertEqual(regular.read_text(), "normal rules")
         self.assertTrue(override.read_text().startswith("override rules"))
         self.assertIn(installer.BEGIN, override.read_text())
+        self.assertEqual(override.read_text().count("<!-- codex-delivery-scope:begin -->"), 1)
 
     def test_corrupt_state_never_turns_an_update_into_a_first_install(self):
         self.install()
@@ -546,7 +678,7 @@ command = "echo inline-user"
 
     def test_readonly_astra_roles_disable_supported_features(self):
         self.install()
-        for name in ("astra_explorer", "astra_locator", "astra_reviewer"):
+        for name in ("astra_explorer", "astra_locator", "astra_reviewer", "astra_evaluator"):
             parsed = tomllib.loads((self.target / f"agents/{name}.toml").read_text())
             self.assertEqual(parsed["features"]["apps"], False)
             self.assertEqual(parsed["features"]["plugins"], False)

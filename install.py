@@ -21,6 +21,8 @@ BUNDLE = ROOT / "bundle"
 STATE = ".codex-agent-kit.json"
 BEGIN = "<!-- codex-agent-kit:begin -->"
 END = "<!-- codex-agent-kit:end -->"
+SCOPE_BEGIN = "<!-- codex-delivery-scope:begin -->"
+SCOPE_END = "<!-- codex-delivery-scope:end -->"
 HELPERS = ("review-workflow.py", "review-contract.py", "review-readonly.sh",
            "run-bounded.py", "work-package-metrics.py", "context-state.py")
 
@@ -369,21 +371,55 @@ def plan_hook_installation(target: Path, merged_config: dict, capture,
     return hooks_json_bytes, hooked_config
 
 
-def instruction_text(old: str, target: Path) -> str:
+def instruction_block(text: str, begin: str, end: str) -> str | None:
+    if begin not in text and end not in text:
+        return None
+    if text.count(begin) != 1 or text.count(end) != 1 or text.index(begin) > text.index(end):
+        raise ValueError("Malformed managed instruction block; reconcile manually")
+    return text[text.index(begin):text.index(end) + len(end)]
+
+
+def delivery_scope_text() -> str:
+    body = (BUNDLE / "delivery-scope.md").read_text(encoding="utf-8").strip()
+    if not body or any(marker in body for marker in (BEGIN, END, SCOPE_BEGIN, SCOPE_END)):
+        raise ValueError("Invalid delivery scope template")
+    return f"{SCOPE_BEGIN}\n{body}\n{SCOPE_END}"
+
+
+def instruction_text(old: str, target: Path, *, scope: str | None = None,
+                     prior_scope_hash: str | None = None, overwrite_local: bool = False) -> str:
     block = (f"{BEGIN}\n## Native Codex delegation\n\n"
              "以本轮 Hook 提供的 Astra 模式为准，默认 ON。OFF 时跳过本段委派规则，按 Codex 原生方式调度。"
              "单独发送 astra on、astra off、astra status 时只报告本轮 Hook 确认的结果，"
              "没有本轮确认则提示检查 /hooks，不能根据历史推断成功。\n\n"
-             f"ON 时 Codex Root 在委派实现、验证或独立审查前，读取 `{target}/astra-planner.md`，"
+             "ON 时明确要求 Codex Root 在大范围探索前、实现及验证开始前判断分工。遵守用户、项目和宿主限制。"
+             "有可独立交付的任务，且并行能减少等待或隔离大量探索上下文、收益超过交接成本时，必须委派对应子代理："
+             "精确定位用 `astra_locator`，跨文件探索用 `astra_explorer`，机械修改用 `astra_worker_fast`，"
+             "有边界的实现用 `astra_worker`，确定性验证用 `astra_validator`，多阶段验证用 `astra_validator_complex`。"
+             "客户界面、解释性报告首次可用时，在整包审查前用 `astra_evaluator` 无提示试用。相同条件修复连续失败两次先停派，按执行协议接管。"
+             "简单任务、强依赖当前上下文或写入冲突时由 Root 处理，保持唯一写入者。先打通用户入口，共用验收的步骤合并。按执行协议分流：局部纯展示且语义不变可直接验证；行为、数据语义、风险不明或指定必审时另派独立 `astra_reviewer`。\n\n"
+             f"ON 时 Root 在首次委派、实施、验证或独立审查前，读取 `{target}/astra-planner.md`，"
              "按入口只读取本轮所需的专项协议，并使用 `astra_*` 角色；当前上下文已有时复用。协议变化或上下文压缩丢失关键规则时补读。"
              "普通问答不触发完整委派流程。子 agent 不读该协议，按 Root 的自包含 TaskSpec 执行。"
              "目标项目的 AGENTS.md 提供项目约束。\n"
              f"{END}")
-    if BEGIN in old or END in old:
-        if old.count(BEGIN) != 1 or old.count(END) != 1 or old.index(BEGIN) > old.index(END):
-            raise ValueError("Malformed managed instruction block; reconcile manually")
-        start, stop = old.index(BEGIN), old.index(END) + len(END)
-        return old[:start] + block + old[stop:]
+    # Scope applies even when delegation is off. Keep these as independent siblings.
+    delegation = instruction_block(old, BEGIN, END)
+    current = instruction_block(old, SCOPE_BEGIN, SCOPE_END)
+    if current and delegation and (BEGIN in current or SCOPE_BEGIN in delegation):
+        raise ValueError("Overlapping managed instruction blocks; reconcile manually")
+    scope = scope if scope is not None else delivery_scope_text()
+    if current is None:
+        if prior_scope_hash is not None and old.strip():
+            raise ValueError("Managed delivery scope markers missing; reconcile manually")
+        block = scope + "\n\n" + block
+    elif current != scope:
+        if not overwrite_local and digest(current.encode()) != prior_scope_hash:
+            raise ValueError("Local edit detected in delivery scope; reconcile manually "
+                             "or use --overwrite-local with --apply (backup retained)")
+        old = old.replace(current, scope, 1)
+    if delegation:
+        return old.replace(delegation, block, 1)
     return old + ("\n\n" if old else "") + block + "\n"
 
 
@@ -591,17 +627,30 @@ def plan(target: Path, overwrite_local: bool = False, skip_instructions: bool = 
                               else dump_toml(merged_config).encode())
 
     instruction_name = None
+    # The inactive instruction file can still hold an older, unedited template.
+    scope_hashes = previous.get("delivery_scope_hashes", {})
+    if (not isinstance(scope_hashes, dict)
+            or any(key not in ("AGENTS.md", "AGENTS.override.md") or not isinstance(value, str)
+                   or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                   for key, value in scope_hashes.items())):
+        raise ValueError("Invalid delivery scope installer state; no installation performed")
     if not skip_instructions:
         override = capture("AGENTS.override.md")
         instruction_name = "AGENTS.override.md" if override and override.strip() else "AGENTS.md"
         old_instructions = (capture(instruction_name) or b"").decode()
-        desired[instruction_name] = instruction_text(old_instructions, target).encode()
+        scope = delivery_scope_text()
+        desired[instruction_name] = instruction_text(
+            old_instructions, target, scope=scope, prior_scope_hash=scope_hashes.get(instruction_name),
+            overwrite_local=overwrite_local).encode()
+        scope_hashes[instruction_name] = digest(scope.encode())
     # Shared configuration is tracked by managed registration, not whole-file hashes.
     managed = {rel: digest(data) for rel, data in desired.items()
                if rel not in ("config.toml", "hooks.json", instruction_name)}
     state = {"version": 1, "files": managed, "context_recovery": context_state,
              "hook_groups": {key: digest(canonical_json(group))
                              for key, group in managed_hook_groups(target).values()}}
+    if scope_hashes:
+        state["delivery_scope_hashes"] = scope_hashes
     desired[STATE] = (json.dumps(state, indent=2) + "\n").encode()
     old = {rel: capture(rel) for rel in desired}
     return desired, old

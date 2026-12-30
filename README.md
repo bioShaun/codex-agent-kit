@@ -2,7 +2,9 @@
 
 将当前 Codex subagent 角色、调度协议和审查工具放在 Git 中维护，让多台机器使用同一套配置，也可以直接在 GitHub 网页或云端开发环境修改后同步。
 
-包含 7 个 Astra 角色、4 个 LazyCodex 角色、按需读取的调度协议、6 个辅助脚本，以及会话调度开关和委派相关的 hook。配置源是 `bundle/`；请在这里修改，提交后在各机器拉取并安装。
+包含 8 个 Astra 角色、4 个 LazyCodex 角色、按需读取的调度协议、6 个辅助脚本，以及会话调度开关和委派相关的 hook。配置源是 `bundle/`；请在这里修改，提交后在各机器拉取并安装。
+
+在本仓库的新会话里说「继续复盘 Codex 子代理」即可接着上次的计划分析。`python3 recap.py status` 显示本机最近一轮交接。参见[增量复盘与归档](docs/recap.md)。
 
 ## 安装
 
@@ -25,6 +27,12 @@ python3 install.py --target /path/to/codex-home --apply
 安装后新开 Codex 主会话，确认角色列表和实际子会话的模型、effort，并在 `/hooks` 核对并信任 `astra_mode.py` 的两条注册、`force_fork_turns_none.py` 和 `reviewer_start_contract.py`。安装检查只证明文件及配置同步，不能证明某台机器的模型账号有权限，也不能证明实际运行时只读隔离。
 
 若全局 `AGENTS.md` 是多家 agent 共用的符号链接，安装器默认拒绝修改链接。已经在共享指令中配置了 `astra-planner.md` 入口的机器（包括本次配置来源机器），安装、预览和检查时均追加 `--skip-instructions`。手工维护入口时，确保委派规则仅在 Astra ON 时生效，OFF 时按 Codex 原生规则调度。
+
+## 任务范围与收尾
+
+安装器默认将 [通用收尾规则](bundle/delivery-scope.md) 写入生效的全局指令文件，独立于 Astra 委派开关。追加工作前要核对验收条件和重大风险。按同一交付项累计两轮修正后，再继续前须简报阻塞和停止条件。非必要优化转入待办，必需验证和审查仍要完成。轮次由 Codex 在任务记录中维护，安装器不负责计数或强制停止进程。
+
+`codex-delivery-scope` 和 `codex-agent-kit` 分别标记收尾规则和委派入口。请将个人规则放在两个区块之外。安装器保留区块外的内容，复用与模板一致的独立补丁，后续按上次安装的内容识别本地改动。收尾区块被手工改写时默认停止并提示核对。缺失或空白的指令文件可以重建。已有正文却丢失已登记的收尾标记，或标记不成对、重复、交叉时需先手动整理。使用 `--skip-instructions` 时两个区块都不写入，需自行维护。
 
 ## 当前会话的调度开关
 
@@ -60,14 +68,14 @@ python3 install.py --target /path/to/codex-home --apply
 
 | 内容 | 安装行为 |
 |---|---|
-| `bundle/agents/*.toml` | 安装全部 11 个角色并显式注册；保留其他角色 |
+| `bundle/agents/*.toml` | 安装全部 12 个角色并显式注册；保留其他角色 |
 | `bundle/config.toml` | 合并其中的审查模型、子代理开关与默认子模型、并发参数 |
 | `bundle/astra-planner.md`、`bundle/protocols/manifest.json` 及其专项协议 | 安装完整协议集，按实际安装目录替换路径占位符；受管文件支持漂移检查和备份 |
 | 6 个辅助脚本 | 安装到目标目录根部；脚本通过相邻文件定位依赖 |
 | `bundle/hooks/astra_mode.py` | 注册 UserPromptSubmit 和 SessionStart，供委派 hook 共用会话状态 |
 | `bundle/hooks/force_fork_turns_none.py`、`reviewer_start_contract.py` | 合并 PreToolUse 和 SubagentStart 条目，OFF 时不改动调用和子代理上下文 |
-| 全局指令 | 更新带标记的简短入口；非空 `AGENTS.override.md` 优先，否则使用 `AGENTS.md` |
-| 本机记录 | `.codex-agent-kit.json` 保存受管文件哈希，`backups/` 保存每次修改前的版本 |
+| 全局指令 | 更新独立的收尾规则与委派入口，非空 `AGENTS.override.md` 优先，否则使用 `AGENTS.md` |
+| 本机记录 | `.codex-agent-kit.json` 保存受管文件及收尾规则的哈希，`backups/` 保存每次修改前的版本 |
 
 已有主模型、provider、登录、API、MCP、插件、权限和项目 trust 配置保持原值。首次合并需要修改 `config.toml` 时，会重新序列化 TOML：**值保留，注释与格式不保留**，原文在备份中；配置已经一致时不重写文件。输出只列文件名，不打印配置或密钥。
 
@@ -76,14 +84,34 @@ python3 install.py --target /path/to/codex-home --apply
 | 角色 | 模型 | effort |
 |---|---|---|
 | `astra_locator`、`astra_validator` | `gpt-6-luna` | low |
-| `astra_explorer`、`astra_worker_fast` | `gpt-6-luna` | medium |
+| `astra_worker_fast` | `gpt-6-luna` | medium |
+| `astra_explorer` | `gpt-6-luna` | high |
 | `astra_worker`、`astra_validator_complex` | `gpt-6.2-sol` | medium |
+| `astra_evaluator` | `gpt-6.3-astra` | high |
 | `astra_reviewer`、三个 `lazycodex-*-reviewer` | `gpt-6.2-sol` | high |
 | `lazycodex-qa-executor` | `gpt-6-luna` | high |
 
-默认子模型为 `gpt-6-luna/low`，审查模型为 `gpt-6.2-sol`；配置来源机器的 Root 使用 `gpt-6.2-astra`，其他机器沿用本机主模型，最多 3 个并发子代理。LazyCodex 角色仅用于相应工作流；其技能/`omo` 等外部工具不随此仓库安装。
+Root 的模型和推理强度由本机配置和会话选择决定，以当前会话实际加载的值为准。只切换主模型时无需重装本套件。修改角色或协议后，运行 `python3 install.py --apply` 和 `python3 install.py --check`，再新开会话验证。
+
+### 首版试用与纠正
+
+客户界面和解释性报告首次可用时，由全新 `astra_evaluator` 只看用户入口，按问题独立试用一次。Root 对照来源核实，需审时另派 Reviewer。试用题与核对依据分开，参见[脱敏样例](docs/user-trials.md)。
+
+升级前先结束在途审查；已冻结的旧包不能跨工具或协议版本使用。新建 spec 需要 [user_check](bundle/protocols/review.md#用户效果证据)，第四次退回起还需 `reassessment.previous_stop`。`review-workflow.py route` 给出[停派与接管判断](bundle/protocols/execution.md#重复失败与接管)，不会自行终止进程、切换模型或修改任务。旧会话如未加载新角色，不能把已有实现线程当作独立试用者。
+
+用户可见的复审从第二次退回起提供 [goal_history](bundle/protocols/review.md#按目标记录修正历史)。同一目标跨工作表、语言和入口累计，执行 `route --history draft.json`，在修正前检查 action。用户可见的 final 需要 [delivery](bundle/protocols/review.md#交付入口核验)。先审后发的包可以标记 pending，发布获准后再对真实入口执行 `verify-delivery`。审查通过与交付版本匹配单独记录。
+
+默认子模型为 `gpt-6-luna/low`，审查模型为 `gpt-6.2-sol`，最多 3 个并发子代理。LazyCodex 角色仅用于相应工作流；其技能/`omo` 等外部工具不随此仓库安装。
 
 资源调度、重任务阈值和临时目录规则由各机器的用户级及项目级 `AGENTS.md` 维护。调度协议和角色遵循当前环境的适用规则，由 Root 在 TaskSpec 中显式传给子代理；本仓库不统一要求安装特定调度工具。测试只使用本仓库 `.work/` 下的小型隔离目录。
+
+## 条件委派与用量核对
+
+Astra ON 时，Root 先打通用户可试用的路径，共用昂贵读取或一次验收的实施步骤合并。独立任务能减少等待或隔离大量探索上下文，且收益超过交接成本时，按任务类型委派。简单、强耦合或写入冲突的任务由 Root 处理。使用 `--skip-instructions` 时需自行维护同等的条件委派入口。
+
+按[实际风险](bundle/protocols/execution.md#按风险分流)决定是否送审。局部等义展示可直接验证；改变统计含义、行为、风险不明或项目指定必审时独立审查。普通代码修正提供上轮快照和处理证据后可[增量复审](bundle/protocols/review.md#派发前就绪检查与复审归因)，仍核对所有文件哈希。初审、strict、final 和范围变化保留完整审查。
+
+`python3 work-package-metrics.py --spec WORK.json` 沿用 `threads[].role` 的 `root` / `child` 输入。Guardian 和业务子代理都填 `child`，明确列出参与本工作包的轮次。输出的 `threads[].kind` 和 `by_thread_kind` 根据日志来源区分 `root`、`guardian`、`delegated` 和 `unknown`。`by_role_model` 保留原有父子分组；两种汇总包含相同请求，不能相加。工具不会自动发现遗漏的线程或轮次。
 
 ## 协议按需读取
 
