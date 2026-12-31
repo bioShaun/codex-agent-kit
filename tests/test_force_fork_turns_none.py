@@ -81,6 +81,21 @@ class ForceForkTurnsNoneTests(unittest.TestCase):
             "message": "already fresh",
         }))
 
+    def test_evaluator_fresh_spawn_keeps_neutral_task(self):
+        neutral = {
+            "agent_type": "astra_evaluator",
+            "task_name": "first_use",
+            "message": "Read the supplied report and distinguish the two empty lists.",
+        }
+        for fork_turns in (None, "all"):
+            with self.subTest(fork_turns=fork_turns):
+                arguments = dict(neutral)
+                if fork_turns is not None:
+                    arguments["fork_turns"] = fork_turns
+                self.assertEqual(self.assert_rewritten(arguments),
+                                 dict(neutral, fork_turns="none"))
+        self.assert_unchanged(event(dict(neutral, fork_turns="none")))
+
     def test_extra_fields_are_preserved(self):
         updated = self.assert_rewritten({
             "agent_type": "astra_locator",

@@ -10,3 +10,14 @@
 | 仅凭最终报告，能否读出图的含义并说明它和正文的关系？ | 实际打开交付格式，核对文字可读性、图例、分母和范围。 |
 
 记录试用者看到的答案、证据位置和卡点。无法访问是环境问题；能访问但无法回答是产品缺口。选另一份未参与修复的样例复核，不能用模型试用替代真实用户意见。追加新题前先区分原需求遗漏与新增需求，不收录原始客户数据。
+
+## 独立试用者宿主兼容性验收（最小脱敏用例）
+
+升级 Codex（含实际承载会话的 App Server）或安装新角色后，在隔离的临时项目中做一次；不使用客户数据、真实生产入口、真实写权限或额外全局配置。以下为有授权的宿主验收步骤，不是安装器/离线 CI 已经证明的运行能力。
+
+1. **加载与派发。** 记录实际 CLI/宿主版本；执行 `python3 install.py --check`（若使用自定义 target 或 skip-instructions，沿用实际安装参数）。新开 Root 会话，确认角色列表包含 `astra_evaluator`、`/hooks` 中 fork 护栏启用且受信任。Multi-Agent V2 派发时显式 `agent_type="astra_evaluator"`、`fork_turns="none"`，不覆盖角色 model/effort。0.180.0 的派发源码和 hook 规范参见[官方实现](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs#L209-L257)及[钩子文档](https://developers.openai.com/codex/hooks)。其他宿主按实际工具契约选择无历史方式。
+2. **普通试用与来源。** 入口只放一份脱敏报告，A 明确显示原始 0 条，B 明确显示原始 3 条、全部排除；给试用者表中第一题和入口，不附实现说明、答案或 Root 的核对材料。Root 单独留一个随机的无敏感意义的历史标记（不进入 TaskSpec 或交付物），检查实际子线程/轮次、派发参数、无历史启动证据、模型与 effort 的运行元数据、入口访问及返回原文。核对 A/B 答案和可见依据；单凭没有复述标记不能证明隔离，也不把 `COMPLETE` 当成验收 PASS。
+3. **反例。** 使用新的试用线程和独立 TaskSpec：入口不可访问时应报告 PARTIAL/BLOCKED，不能换到源代码或内部数据取得答案；交付物缺少 B 的原始计数时应说明无法确定，不能把空集判为原始 0。若试用任务误附预期答案或操作路径，应标明受污染，不能算独立结论。若要核验真实用户权限或严格盲测，另用只含交付物的受控环境及普通只读账号，Root 留下在临时无害哨兵路径上的读/写权限正反例。权限探针与体验试用分开，不让试用者接触源码或答案。
+4. **结果判定。** 官方 [role.rs](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/agent/role.rs#L33-L115) 和 [child_config.rs](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/agent/child_config.rs#L214-L243) 表明角色不能缩小父会话文件系统权限或替换 MCP 设置；角色的 `sandbox_mode` 和 `agents.enabled` 不构成强制隔离，受管理的 feature 也需按实际宿主核实。若角色模型、hook 信任、入口权限或必要实际证据缺失，标为未验证/阻塞；严禁通过提权、重新开启全部插件、复用旧实现线程来声称独立验收。保留本次最小证据及限制，只有相应验收要求被满足的才通过，不要求每个项目重复跑宿主兼容性测试。
+
+离线测试只覆盖注册、配置文件和模拟 hook 输入/输出，不能代替上述真实宿主验收。

@@ -58,7 +58,7 @@ preflight 校验快照标识、声明文件存在及覆盖关系；不会重新�
 ]}
 ```
 
-运行 `route --history draft.json`。示例触发 root_takeover，停止原派发，Root 确认写入停止、接管并追加实际结果。Root 接管后重新计算其修复次数，累计失败保留。Root 连续失败两次触发 replan，先改变方案，再由 Root 追加 `status=replanned` 和决策依据。仍须补验。工具拒绝同目标同批重复登记、未接管继续派 Worker、未重评继续修复及未解除的停派状态。final 审查要求所列目标最后一条均为 `passed`。工具按声明的历史计算，不自动识别拆名、漏报或证据语义；与交付项累计轮数及 `prior_returns` 分开记录。
+运行 `route --history draft.json`。示例触发 root_takeover，停止原派发，Root 确认写入停止、接管并追加实际结果。工具分开累计未关闭目标内 Worker 和 Root 的修复失败（`failed_fixes_by_owner`），换负责人不混计、不清除另一方的历史；`failed_fixes` 为当前批次负责人的计数。触发接管后将 Root 的接管修复次数从零重新计算，累计失败保留。每个目标的 `required_owner=root` 在接管后的 retry 中继续有效，禁止 Worker 继续修复或登记 passed，直到 Root 验证通过或明确重评。Root 连续失败两次触发 replan，先改变方案，再由 Root 追加 `status=replanned` 和决策依据，方可重新决定负责人。仍须补验。工具拒绝同目标同批重复登记、未接管继续派 Worker、未重评继续修复及未解除的停派状态。final 审查要求所列目标最后一条均为 `passed`。工具按声明的历史计算，不自动识别拆名、漏报或证据语义；与交付项累计轮数及 `prior_returns` 分开记录。
 
 ## 纠正计数与目标重评
 

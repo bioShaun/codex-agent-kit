@@ -214,6 +214,105 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
         self.assertEqual(json.loads(route().stdout)['goals']['language']['total_failures'], 4)
         self.assertEqual(self.workflow('route', '--history', str(path), '--owner', 'worker', '--failed-fixes', '0').returncode, 2)
 
+    def test_goal_takeover_persists_after_first_root_failure(self):
+        path = self.root / 'history.json'
+
+        def row(batch, owner, status='failed'):
+            return dict(goal='language', batch=str(batch), owner=owner,
+                        status=status, evidence='current result')
+
+        rows = [row(1, 'worker'), row(2, 'worker'), row(3, 'root')]
+
+        def route(history):
+            path.write_text(json.dumps({'goal_history': history}))
+            return self.workflow('route', '--history', str(path))
+
+        run = route(rows)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        state = json.loads(run.stdout)['goals']['language']
+        self.assertEqual(state['action'], 'retry')
+        self.assertEqual(state['required_owner'], 'root')
+        self.assertEqual(state['failed_fixes'], 1)
+        self.assertEqual(state['total_failures'], 3)
+        for status in ('failed', 'passed'):
+            run = route(rows + [row(4, 'worker', status)])
+            self.assertEqual(run.returncode, 2, run.stdout)
+            self.assertIn('root_takeover', json.loads(run.stdout)['contract_error'])
+        closed = json.loads(route(rows + [row(4, 'root', 'passed')]).stdout)
+        self.assertEqual(closed['action'], 'retry')
+        self.assertIsNone(closed['goals']['language']['required_owner'])
+        self.assertEqual(closed['goals']['language']['total_failures'], 3)
+
+        failed = rows + [row(4, 'root')]
+        self.assertEqual(json.loads(route(failed).stdout)['action'], 'replan')
+        run = route(failed + [row(5, 'root', 'passed')])
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn('replan required', json.loads(run.stdout)['contract_error'])
+        replanned = failed + [row(5, 'root', 'replanned'), row(6, 'worker', 'passed')]
+        state = json.loads(route(replanned).stdout)['goals']['language']
+        self.assertEqual(state['status'], 'passed')
+        self.assertIsNone(state['required_owner'])
+        self.assertEqual(state['total_failures'], 4)
+
+    def test_goal_failure_counts_do_not_mix_or_reset_on_owner_switch(self):
+        path = self.root / 'history.json'
+
+        def route(owners):
+            rows = [dict(goal='language', batch=str(i), owner=owner, status='failed',
+                         evidence='goal still fails') for i, owner in enumerate(owners)]
+            path.write_text(json.dumps({'goal_history': rows}))
+            run = self.workflow('route', '--history', str(path))
+            self.assertEqual(run.returncode, 0, run.stdout)
+            return json.loads(run.stdout)['goals']['language']
+
+        state = route(['worker', 'root'])
+        self.assertEqual(state['action'], 'retry')
+        self.assertEqual(state['failed_fixes'], 1)
+        self.assertEqual(state['failed_fixes_by_owner'], {'worker': 1, 'root': 1})
+        self.assertEqual(state['total_failures'], 2)
+        self.assertEqual(route(['worker', 'root', 'root'])['action'], 'replan')
+
+        # Taking over must not lose earlier Worker failures or inherit a pre-takeover
+        # Root failure as its first post-takeover repair.
+        state = route(['worker', 'root', 'worker'])
+        self.assertEqual(state['action'], 'root_takeover')
+        self.assertEqual(state['failed_fixes_by_owner'], {'worker': 2, 'root': 0})
+        self.assertEqual(state['required_owner'], 'root')
+        state = route(['worker', 'root', 'worker', 'root'])
+        self.assertEqual(state['action'], 'retry')
+        self.assertEqual(state['failed_fixes'], 1)
+        self.assertEqual(state['total_failures'], 4)
+
+    def test_final_prepare_rejects_worker_closure_during_root_takeover(self):
+        self.prepare_package('final')
+        path = self.root / 'spec-final' / 'takeover.json'
+        spec = json.loads(path.with_name('spec.json').read_text())
+        spec.update(user_check=dict(scenario='read report', observed='labels correct',
+                                    contrast='old versus new', evidence='validation.log'),
+                    delivery=dict(kind='service', entry='viewer', expected_version='v1', pending=True),
+                    prior_returns=2, prior_findings_file='validation.log')
+        spec['goal_history'] = [
+            dict(goal='labels', batch=str(i), owner=owner, status=status, evidence='fixture')
+            for i, (owner, status) in enumerate(
+                [('worker', 'failed'), ('worker', 'failed'), ('root', 'failed'), ('worker', 'passed')])
+        ]
+        target = self.root / 'takeover'
+
+        def prepare():
+            path.write_text(json.dumps(spec))
+            return self.workflow('prepare', '--spec', str(path), '--output', str(target),
+                                 '--protocol-sha256', self.protocol_sha256())
+
+        run = prepare()
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn('root_takeover', json.loads(run.stdout)['contract_error'])
+        self.assertFalse(target.exists())
+        spec['goal_history'][-1]['owner'] = 'root'
+        run = prepare()
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertEqual(json.loads(run.stdout)['delivery_status'], 'pending')
+        self.assertTrue(json.loads(self.workflow('check', str(target)).stdout)['ready'])
+
     def test_user_check_requires_bound_evidence_and_stays_out_of_review_instructions(self):
         base = self.prepare_package('code')
         path = self.root / 'spec-code' / 'case.json'
