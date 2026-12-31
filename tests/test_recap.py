@@ -179,3 +179,39 @@ class RecapTests(unittest.TestCase):
         _, data = self.scan('--since', self.begin, '--until', self.end)
         self.assertEqual(len(data['reviews']), 1)
         self.assertIsNone(data['reviews'][0]['uncached'])
+
+    def test_open_long_and_open_uncached_summary(self):
+        self.log('main', None, 1)
+        for i in range(5):
+            self.log(f'open{i}', 'astra_reviewer', 2 + i, 'REQUEST_CHANGES (code)')
+        _, data = self.scan('--since', self.begin, '--until', self.end)
+        self.assertEqual(data['summary']['closed'], 0)
+        self.assertEqual(data['summary']['long'], 0)
+        self.assertEqual(data['summary']['open_groups'], 1)
+        self.assertEqual(data['summary']['open_long'], 1)
+        self.assertEqual(data['summary']['open_uncached'], 20)
+
+        meta = {'id': 'partial_open', 'source': {'subagent': {'thread_spawn': {'agent_role': 'astra_reviewer'}}},
+                'parent_thread_id': 'main'}
+        events = [
+            {'type': 'session_meta', 'timestamp': '2025-12-24T15:00:00Z', 'payload': meta},
+            {'type': 'event_msg', 'timestamp': '2025-12-24T15:00:00Z',
+             'payload': {'type': 'task_started', 'turn_id': 't1', 'root_turn_id': 't'}},
+            {'type': 'token_usage_record', 'timestamp': '2025-12-24T15:30:00Z',
+             'payload': {'thread_id': 'partial_open', 'turn_id': 't1', 'response_id': 'r1',
+                         'usage': {'input_tokens': 10, 'cached_input_tokens': 2, 'output_tokens': 1}}},
+            {'type': 'token_usage_record', 'timestamp': '2025-12-25T08:00:00Z',
+             'payload': {'thread_id': 'partial_open', 'turn_id': 't1', 'response_id': 'r2',
+                         'usage': {'input_tokens': 10, 'cached_input_tokens': 6, 'output_tokens': 2}}},
+            {'type': 'event_msg', 'timestamp': '2025-12-25T08:05:00Z',
+             'payload': {'type': 'task_complete', 'turn_id': 't1', 'root_turn_id': 't',
+                         'last_agent_message': 'REQUEST_CHANGES (final)\n'}},
+        ]
+        path = self.base / 'partial_open.jsonl'
+        path.write_text('\n'.join(map(json.dumps, events)) + '\n')
+        self.db.execute('INSERT INTO threads VALUES (?, 1900000000)', (str(path),))
+        self.db.commit()
+        _, data = self.scan('--since', self.begin, '--until', self.end)
+        self.assertEqual(data['summary']['open_groups'], 2)
+        self.assertEqual(data['summary']['open_long'], 1)
+        self.assertIsNone(data['summary']['open_uncached'])

@@ -479,7 +479,7 @@ def prior_returns(spec: dict[str, Any]) -> int:
         if count >= 4:
             fields.append('previous_stop')
         if count >= 5:
-            fields.append('strategy')
+            fields.extend(['strategy', 'scope_check'])
         for field in fields:
             if not isinstance(decision.get(field), str) or not decision[field].strip():
                 raise WorkflowError(f'reassessment.{field} must be nonempty text')
@@ -496,7 +496,7 @@ def correction_action(count: int) -> str:
     if count >= 4:
         action += '先核对上轮停止条件，记录 previous_stop。'
     if count >= 5:
-        action += '比较替代方案、拆分与验收范围，补充 strategy。需等复审的正式计算或发布先运行 before-action。'
+        action += '先核对改动范围是否超出初始任务边界（scope_check），再比较替代方案、明确拒绝、拆分或回退扩改的代价与弃选理由（strategy）。需等复审的正式计算或发布先运行 before-action。'
     return action
 
 

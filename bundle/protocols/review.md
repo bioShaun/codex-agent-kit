@@ -79,7 +79,7 @@ python3 @@CODEX_HOME_SHELL@@/review-workflow.py before-action PACKAGE --receipt 
 
 ## 纠正计数与目标重评
 
-相同未关闭问题下一次 prepare 须填上次 `receive` 返回的 `prior_returns` 及 `prior_findings_file`（BLOCKED、格式重发、重复接收不递增）。第 3 次退回起必填 `reassessment`（`goal`、`remaining`、`reason`、`stop_when`）；第 4 次起增填 `previous_stop`；第 5 次起增填 `strategy`。记录保存在 spec，勿写入 Reviewer 指令或 brief。
+相同未关闭问题下一次 prepare 须填上次 `receive` 返回的 `prior_returns` 及 `prior_findings_file`（BLOCKED、格式重发、重复接收不递增）。第 3 次退回起必填 `reassessment`（`goal`、`remaining`、`reason`、`stop_when`）；第 4 次起增填 `previous_stop`；第 5 次起增填 `strategy`（须比较继续适配与拒绝、拆分或回退扩改的取舍）与 `scope_check`（对照原始任务范围说明改动边界是否已溢出及是否收敛）。记录保存在 spec，勿写入 Reviewer 指令或 brief。
 
 ```json
 {
@@ -90,7 +90,8 @@ python3 @@CODEX_HOME_SHELL@@/review-workflow.py before-action PACKAGE --receipt 
     "previous_stop": "关联回归再次失败，已停止逐表补丁",
     "reason": "旧表属已承诺生产输入，关联丢行阻塞导出",
     "stop_when": "样例测试可继续，回归和复审通过后再提交正式计算",
-    "strategy": "改为共用读取器，保留新旧表验收"
+    "strategy": "改为共用读取器，保留新旧表验收",
+    "scope_check": "改动限于读取器与对应回归测试，未扩大到报告展示层"
   }
 }
 ```

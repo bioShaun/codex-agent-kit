@@ -259,13 +259,17 @@ def collect(home, begin, end):
         read_thread(path, begin, end, stats, starts, results, pending, warnings)
     groups = list(sequences(results, starts))
     closed = [g for g in groups if g['status'] == 'closed']
+    opened = [g for g in groups if g['status'] == 'open']
     data = dict(since=begin.isoformat(), until=end.isoformat(), roles=stats, reviews=groups,
                 pending=[dict(thread=i, role=r, started=t) for (i, _), (r, t) in pending.items()],
                 warnings=warnings,
                 summary=dict(closed=len(closed), first_pass=sum(g['rounds']==1 for g in closed),
                              within_two=sum(g['rounds']<=2 for g in closed),
                              cross_window=sum(g['status']=='cross_window' for g in groups),
-                             open_groups=sum(g['status']=='open' for g in groups),
+                             open_groups=len(opened),
+                             open_long=sum(g['rounds']>=5 for g in opened),
+                             open_uncached=sum(g['uncached'] for g in opened)
+                             if all(g['uncached'] is not None for g in opened) else None,
                              long=sum(g['rounds']>=5 for g in closed),
                              rounds=sum(g['rounds'] for g in closed),
                              repeat_uncached=sum(g['repeat_uncached'] for g in closed)

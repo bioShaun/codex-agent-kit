@@ -159,7 +159,9 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
         decision['previous_stop'] = 'New input format; previous regression still passes.'
         self.assertIn('方案', receive(prepare(4, decision), 'REQUEST_CHANGES')['next_action'])
         prepare(5, decision, 'strategy')
-        decision['strategy'] = 'replace parser after comparing scope'
+        decision['strategy'] = 'replace parser after comparing reject and split alternatives'
+        prepare(5, decision, 'scope_check')
+        decision['scope_check'] = 'limited to parser and tests; no scope expansion'
         result = receive(prepare(6, decision), 'BLOCKED')
         self.assertEqual(result['prior_returns'], 6)
         self.assertNotIn('next_action', result)
