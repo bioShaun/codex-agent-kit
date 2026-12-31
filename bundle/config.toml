@@ -1,6 +1,9 @@
 # Only these settings are managed. Machine-specific configuration stays local.
 review_model = "gpt-6.2-sol"
 
+[features]
+hooks = true
+
 [agents]
 enabled = true
 max_concurrent_threads_per_session = 3

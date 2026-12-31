@@ -137,3 +137,45 @@ class RecapTests(unittest.TestCase):
                        '归因[a12345]: 初始遗漏\n归因[a12345]: 修复引入'):
             (folder / 'notes.md').write_text('## 本轮总结\n' + labels + '\n## 下一轮计划\n检查')
             self.call('finish', str(folder), ok=False)
+
+    def test_scan_tolerates_missing_empty_and_truncated_rollouts(self):
+        self.log('main', None, 1)
+        missing = self.base / 'missing.jsonl'
+        empty = self.base / 'empty.jsonl'
+        empty.write_text('')
+        truncated = self.base / 'truncated.jsonl'
+        header = {'type': 'session_meta', 'timestamp': '2025-12-25T02:00:00Z',
+                  'payload': {'id': 'trunc', 'source': 'vscode'}}
+        truncated.write_text(json.dumps(header) + '\n{"type":"event_msg"\n')
+        for p in (missing, empty, truncated):
+            self.db.execute('INSERT INTO threads VALUES (?, 1900000000)', (str(p),))
+        self.db.commit()
+        _, data = self.scan('--since', self.begin, '--until', self.end)
+        self.assertEqual(len(data['warnings']['skipped_rollouts']), 2)
+        self.assertEqual(len(data['warnings']['partial_lines']), 1)
+
+    def test_cross_window_review_marks_partial_uncached_as_none(self):
+        self.log('main', None, 1)
+        meta = {'id': 'cross', 'source': {'subagent': {'thread_spawn': {'agent_role': 'astra_reviewer'}}},
+                'parent_thread_id': 'main'}
+        events = [
+            {'type': 'session_meta', 'timestamp': '2025-12-24T15:00:00Z', 'payload': meta},
+            {'type': 'event_msg', 'timestamp': '2025-12-24T15:00:00Z',
+             'payload': {'type': 'task_started', 'turn_id': 't1', 'root_turn_id': 'rt'}},
+            {'type': 'token_usage_record', 'timestamp': '2025-12-24T15:30:00Z',
+             'payload': {'thread_id': 'cross', 'turn_id': 't1', 'response_id': 'r1',
+                         'usage': {'input_tokens': 10, 'cached_input_tokens': 2, 'output_tokens': 1}}},
+            {'type': 'token_usage_record', 'timestamp': '2025-12-25T02:00:00Z',
+             'payload': {'thread_id': 'cross', 'turn_id': 't1', 'response_id': 'r2',
+                         'usage': {'input_tokens': 10, 'cached_input_tokens': 6, 'output_tokens': 2}}},
+            {'type': 'event_msg', 'timestamp': '2025-12-25T02:05:00Z',
+             'payload': {'type': 'task_complete', 'turn_id': 't1', 'root_turn_id': 'rt',
+                         'last_agent_message': 'PASS (code)\n'}},
+        ]
+        path = self.base / 'cross.jsonl'
+        path.write_text('\n'.join(map(json.dumps, events)) + '\n')
+        self.db.execute('INSERT INTO threads VALUES (?, 1900000000)', (str(path),))
+        self.db.commit()
+        _, data = self.scan('--since', self.begin, '--until', self.end)
+        self.assertEqual(len(data['reviews']), 1)
+        self.assertIsNone(data['reviews'][0]['uncached'])

@@ -11,12 +11,15 @@ ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "bundle" / "hooks" / "reviewer_start_contract.py"
 
 
-def run_hook(raw: bytes) -> subprocess.CompletedProcess:
+def run_hook(raw: bytes, *, safe_path: bool = False) -> subprocess.CompletedProcess:
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    if safe_path:
+        env["PYTHONSAFEPATH"] = "1"
     return subprocess.run(
         [sys.executable, str(HOOK)],
         input=raw,
         capture_output=True,
-        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+        env=env,
     )
 
 
@@ -89,6 +92,15 @@ class ReviewerStartContractTests(unittest.TestCase):
         for raw in samples:
             with self.subTest(raw=raw):
                 self.assert_unchanged(raw)
+
+    def test_session_id_edge_cases_and_safepath_still_inject(self):
+        for sid in (None, "", "urn:codex:sess.1"):
+            with self.subTest(session_id=sid):
+                proc = run_hook(event("astra_reviewer", session_id=sid), safe_path=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, b"")
+                context = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("PASS (code)", context)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 EXIT_ERROR = 2
-REVISION = "2"
+REVISION = "3"
 LIMITATION = (
     "This helper detects bound-file drift and contract errors; it cannot intercept callers "
     "that bypass it and does not prove host enforcement, reviewer independence, or acceptance."
@@ -56,22 +56,28 @@ def json_bytes(value: Any) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
 
 
-def load_json_bytes(data: bytes, label: str) -> Any:
-    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key, value in items:
-            if key in out:
-                raise WorkflowError(f"duplicate JSON key in {label}: {key}")
-            out[key] = value
-        return out
-
+def _load_common():
+    path = Path(__file__).resolve().with_name("_kit_common.py")
+    if not path.is_file():
+        raise WorkflowError(f"missing shared helper: {path}")
+    spec = importlib.util.spec_from_file_location("_kit_common", path)
+    if spec is None or spec.loader is None:
+        raise WorkflowError("cannot load shared helper")
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
-        return json.loads(data.decode("utf-8"), object_pairs_hook=pairs,
-                          parse_constant=lambda x: (_ for _ in ()).throw(WorkflowError(f"invalid JSON constant in {label}: {x}")))
-    except UnicodeDecodeError as exc:
-        raise WorkflowError(f"{label} is not UTF-8: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise WorkflowError(f"invalid {label} JSON: {exc.msg}") from exc
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+_COMMON = _load_common()
+
+
+def load_json_bytes(data: bytes, label: str) -> Any:
+    return _COMMON.load_strict_json(data, label, WorkflowError)
 
 
 def sibling(name: str) -> Path:
@@ -272,6 +278,48 @@ def required_text(record, key, label):
     return value.strip()
 
 
+def passed_review(receipt: Path, *, current_package: Path | None = None):
+    """Replay a preserved verdict. Only a new action needs live source checks."""
+    receipt = canonical_path(receipt)
+    package = receipt.parent.parent
+    if receipt.parent.name != 'receipts' or not receipt.name.startswith('receipt-'):
+        raise WorkflowError('expected a receive receipt directory')
+    if current_package is not None and package != canonical_path(current_package):
+        raise WorkflowError('receipt belongs to another package')
+    meta = load_json_bytes(regular_bytes(receipt / 'receipt.json', 'receipt'), 'receipt')
+    if (meta.get('contract_error') is not None or meta.get('receipt') != str(receipt)
+            or meta.get('package') != str(package)):
+        raise WorkflowError('invalid receipt binding')
+    request = trusted_request(package, require_current_revisions=(current_package is not None))
+    result = receipt / 'result.original'
+    candidate = receipt / 'state.candidate.json'
+    if (file_hash(result, 'result') != meta.get('result_sha256') or
+            file_hash(candidate, 'state') != meta.get('state_sha256')):
+        raise WorkflowError('receipt result or state drift')
+    contract = load_contract()
+    parsed = contract.parse_result(request, str(result))
+    contract.validate_state(request, parsed, str(candidate))
+    state = load_json_bytes(regular_bytes(candidate, 'state'), 'state')
+    if parsed['review_verdict'] != 'PASS' or state['validation'] != 'PASS':
+        raise WorkflowError('review and validation must both PASS')
+    if current_package is not None:
+        check_package(package)
+        if file_hash(Path(meta['state_output']), 'current state') != meta['state_sha256']:
+            raise WorkflowError('current state no longer matches receipt')
+    return state, load_json_bytes(regular_bytes(package / 'spec.json', 'saved spec'), 'saved spec')
+
+
+def before_action(args):
+    state, spec = passed_review(Path(args.receipt), current_package=Path(args.package))
+    if args.action == 'publish' and (state['final_acceptance'] != 'PASS' or not args.authorized):
+        raise WorkflowError('publish requires final acceptance PASS and explicit --authorized')
+    if state['review_kind'] == 'final' and state['code_review'] not in {'PASS', 'NOT_REQUESTED'}:
+        raise WorkflowError('unresolved code review')
+    return {'ready': True, 'action': args.action, 'scope_id': state['scope_id'],
+            'snapshot_id': state['snapshot_id'], 'stop_when': spec.get('reassessment', {}).get('stop_when'),
+            'host_enforcement': False, 'limitations': [LIMITATION]}
+
+
 def goal_route(spec, *, stop=False, previews=0, stalled=0):
     """Replay one result per goal and repair batch, irrespective of file or thread."""
     rows = spec.get('goal_history') if isinstance(spec, dict) else None
@@ -286,7 +334,7 @@ def goal_route(spec, *, stop=False, previews=0, stalled=0):
         if (goal, batch) in seen:
             raise WorkflowError('duplicate goal_history batch for the same goal')
         seen.add((goal, batch))
-        if owner not in ('root', 'worker') or status not in ('initial', 'failed', 'passed', 'replanned'):
+        if owner not in ('root', 'worker') or status not in ('initial', 'failed', 'passed', 'pending_review', 'replanned'):
             raise WorkflowError('invalid goal_history owner or status')
         if status == 'initial' and goal in goals:
             raise WorkflowError('initial cannot reset goal_history')
@@ -300,6 +348,22 @@ def goal_route(spec, *, stop=False, previews=0, stalled=0):
         # A retry after Root's first failure is still a Root-only retry.
         if state['required_owner'] == 'root' and owner != 'root':
             raise WorkflowError('root_takeover required before another repair')
+        if state['action'] == 'await_review':
+            raise WorkflowError('resolve pending_review in the same batch before another repair')
+        if status == 'pending_review':
+            state.update(status=status, action='await_review')
+            continue
+        if status == 'passed':
+            if 'no_review_reason' in row and 'review_kind' not in spec and 'receipt' not in row:
+                required_text(row, 'no_review_reason', 'goal_history')
+            else:
+                receipt = Path(required_text(row, 'receipt', 'goal_history'))
+                if not receipt.is_absolute():
+                    raise WorkflowError('goal_history.receipt must be an absolute receipt directory')
+                _, reviewed = passed_review(receipt)
+                if not any(r['goal'] == goal and r['batch'] == batch and r['owner'] == owner
+                           and r['status'] == 'pending_review' for r in reviewed.get('goal_history', [])):
+                    raise WorkflowError('receipt does not cover this pending goal, batch and owner')
         counts = state['failed_fixes_by_owner']
         if status == 'failed':
             counts[owner] += 1
@@ -315,7 +379,7 @@ def goal_route(spec, *, stop=False, previews=0, stalled=0):
             # Start the Root's takeover budget separately from any earlier repair.
             counts['root'] = 0
     result = repair_route('root', 0, stop, previews, stalled)
-    priority = ['retry', 'check_outcome', 'root_takeover', 'replan']
+    priority = ['retry', 'await_review', 'check_outcome', 'root_takeover', 'replan']
     action = max([result['action']] + [s['action'] for s in goals.values()], key=priority.index)
     return dict(result, action=action, retry_allowed=action == 'retry', goals=goals)
 
@@ -403,9 +467,9 @@ def prior_returns(spec: dict[str, Any]) -> int:
     user_check = spec.get('user_check')
     if 'goal_history' in spec or (count >= 2 and isinstance(user_check, dict) and 'internal_reason' not in user_check):
         route = goal_route(spec)
-        if not route['retry_allowed']:
+        if route['action'] not in ('retry', 'await_review'):
             raise WorkflowError(f"goal_history: {route['action']} required before review")
-        if spec['review_kind'] == 'final' and any(g['status'] != 'passed' for g in route['goals'].values()):
+        if spec['review_kind'] == 'final' and any(g['status'] not in ('passed', 'pending_review') for g in route['goals'].values()):
             raise WorkflowError('goal_history: unresolved goals require verified closure before final review')
     if count >= 3 or 'reassessment' in spec:
         decision = spec.get('reassessment')
@@ -428,11 +492,11 @@ def correction_action(count: int) -> str:
     if count == 2:
         return '按用户目标汇总跨字段修正。同一批只计一次，先运行 route --history 草稿.json 判断是否停派。'
     action = '先重评整体目标、剩余任务和继续收益，写明收敛或暂停条件（reassessment: goal, remaining, reason, stop_when）。'
-    action += '按用户目标跨字段累计，运行 route --history 草稿.json，勿用总退回数。'
+    action += '先核对当前规范输入、承诺兼容范围和生产依赖，未承诺的旧格式先评估明确拒绝。按用户目标跨字段累计，运行 route --history 草稿.json，勿用总退回数。'
     if count >= 4:
         action += '先核对上轮停止条件，记录 previous_stop。'
     if count >= 5:
-        action += '比较替代方案、拆分与验收范围，补充 strategy。'
+        action += '比较替代方案、拆分与验收范围，补充 strategy。需等复审的正式计算或发布先运行 before-action。'
     return action
 
 
@@ -705,16 +769,23 @@ def check_package(package: Path) -> dict[str, Any]:
             "review_kind": request["review_kind"], "acceptance_proof": False, "limitations": [LIMITATION]}
 
 
-def trusted_request(package: Path) -> dict[str, Any]:
+def trusted_request(package: Path, *, require_current_revisions: bool = True) -> dict[str, Any]:
     """Load a request after control bindings pass, without assuming source freshness."""
     workflow = load_json_bytes(regular_bytes(package / "workflow.json", "workflow"), "workflow")
     if not isinstance(workflow, dict) or workflow.get("schema_version") != 1:
         raise WorkflowError("unsupported workflow schema")
     if workflow.get("package_path") != str(package):
         raise WorkflowError("package path does not match its binding")
-    for key, actual in current_revisions().items():
-        if workflow.get(key) != actual:
-            raise WorkflowError(f"current {key} does not match prepared package")
+    for key in ("protocol_sha256", "helper_sha256", "dependency_sha256"):
+        digest = workflow.get(key)
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise WorkflowError(f"workflow {key} is missing or invalid")
+    if not isinstance(workflow.get("helper_revision"), str) or not workflow["helper_revision"].strip():
+        raise WorkflowError("workflow helper_revision is missing or invalid")
+    if require_current_revisions:
+        for key, actual in current_revisions().items():
+            if workflow.get(key) != actual:
+                raise WorkflowError(f"current {key} does not match prepared package")
     controls = workflow.get("control_sha256")
     if not isinstance(controls, dict) or set(controls) != set(CONTROL_NAMES):
         raise WorkflowError("workflow control hash set is invalid")
@@ -871,7 +942,8 @@ def receive(args: argparse.Namespace) -> dict[str, Any]:
         candidate.write_bytes(json_bytes(state))
         load_contract().validate_state(request, parsed, str(candidate))
         atomic_state(state_path, state)
-        progress = {"prior_returns": checked["prior_returns"], "delivery_status": checked['delivery_status']}
+        progress = {"prior_returns": checked["prior_returns"], "delivery_status": checked['delivery_status'],
+                    'review_verdict': parsed['review_verdict']}
         if checked['delivery_status'] == 'pending':
             progress['delivery_reminder'] = '仅发布前验收。授权发布后运行 verify-delivery 并回读实际入口。'
         if parsed["review_verdict"] == "REQUEST_CHANGES":
@@ -907,6 +979,266 @@ def receive(args: argparse.Namespace) -> dict[str, Any]:
         raise WorkflowError(str(exc), receipt=str(receipt), diagnostics=diagnostics) from exc
 
 
+def _parse_json_arg(raw: str, label: str) -> Any:
+    if raw.startswith("@"):
+        path = canonical_path(raw[1:])
+        return load_json_bytes(regular_bytes(path, label), label)
+    return load_json_bytes(raw.encode("utf-8"), label)
+
+
+def _series_paths(series_arg: str) -> tuple[Path, Path]:
+    raw = Path(series_arg)
+    if raw.is_symlink():
+        raise WorkflowError(f"series directory must not be a symlink: {raw}")
+    series_dir = canonical_path(raw)
+    ledger_path = series_dir / "ledger.json"
+    if ledger_path.is_symlink():
+        raise WorkflowError(f"series ledger must not be a symlink: {ledger_path}")
+    return series_dir, ledger_path
+
+
+def _load_ledger(series_arg: str) -> tuple[Path, Path, dict[str, Any]]:
+    series_dir, ledger_path = _series_paths(series_arg)
+    ledger = load_json_bytes(regular_bytes(ledger_path, "series ledger"), "series ledger")
+    if not isinstance(ledger, dict) or ledger.get("series_version") != 1:
+        raise WorkflowError("unsupported series ledger version")
+    return series_dir, ledger_path, ledger
+
+
+def _abs_list(values: list[str], label: str) -> list[str]:
+    base = Path.cwd()
+    return [str(p) for p in path_list(values, base, label, nonempty=bool(values))]
+
+
+def _append_unique_path(paths: list[str], extra: str) -> list[str]:
+    seen = {os.path.realpath(p) for p in paths}
+    if os.path.realpath(extra) not in seen:
+        return [*paths, extra]
+    return list(paths)
+
+
+def _upsert_goal_row(history: list[dict[str, Any]], row: dict[str, Any]) -> list[dict[str, Any]]:
+    updated = [dict(item) for item in history]
+    for index in range(len(updated) - 1, -1, -1):
+        item = updated[index]
+        if (item.get("goal") == row["goal"] and item.get("batch") == row["batch"]
+                and item.get("status") == "pending_review"):
+            updated[index] = row
+            return updated
+    updated.append(row)
+    return updated
+
+
+def series_init(args: argparse.Namespace) -> dict[str, Any]:
+    series_dir, ledger_path = _series_paths(args.series_dir)
+    if ledger_path.exists():
+        raise WorkflowError(f"series ledger already exists: {ledger_path}")
+    if series_dir.exists() and not series_dir.is_dir():
+        raise WorkflowError(f"series path is not a directory: {series_dir}")
+    budget = _parse_json_arg(args.budget, "budget") if args.budget else None
+    validate_budget(budget, args.isolation == "strict")
+    user_check = _parse_json_arg(args.user_check, "user_check") if args.user_check else None
+    delivery = _parse_json_arg(args.delivery, "delivery") if args.delivery else None
+    instructions = str(resolve_input(args.instructions_file, Path.cwd(), "instructions_file"))
+    ledger: dict[str, Any] = {
+        "series_version": 1,
+        "scope_id": args.scope_id,
+        "review_kind": args.review_kind,
+        "isolation_requirement": args.isolation,
+        "instructions_file": instructions,
+        "files": _abs_list(args.files, "files"),
+        "required_files": _abs_list(args.required_files, "required_files"),
+        "validation_evidence": _abs_list(args.validation_evidence or [], "validation_evidence"),
+        "user_check": user_check,
+        "delivery": delivery,
+        "budget": budget,
+        "prior_returns": 0,
+        "goal_history": [],
+        "rounds": [],
+        "last_package": None,
+        "last_receipt": None,
+    }
+    series_dir.mkdir(parents=True, exist_ok=True)
+    atomic_state(ledger_path, ledger)
+    return {"initialized": True, "series": str(series_dir), "ledger": str(ledger_path)}
+
+
+def series_goal(args: argparse.Namespace) -> dict[str, Any]:
+    series_dir, ledger_path, ledger = _load_ledger(args.series_dir)
+    row: dict[str, Any] = {
+        "goal": args.goal,
+        "batch": args.batch,
+        "owner": args.owner,
+        "status": args.status,
+        "evidence": args.evidence,
+    }
+    if args.receipt is not None:
+        row["receipt"] = args.receipt
+    if args.no_review_reason is not None:
+        row["no_review_reason"] = args.no_review_reason
+    candidate = _upsert_goal_row(ledger.get("goal_history", []), row)
+    route = goal_route({"review_kind": ledger["review_kind"], "goal_history": candidate})
+    ledger["goal_history"] = candidate
+    atomic_state(ledger_path, ledger)
+    return {**route, "series": str(series_dir)}
+
+
+def series_prepare(args: argparse.Namespace) -> dict[str, Any]:
+    series_dir, ledger_path, ledger = _load_ledger(args.series_dir)
+    round_num = len(ledger.get("rounds", [])) + 1
+    if args.review_kind is not None:
+        ledger["review_kind"] = args.review_kind
+    if args.isolation is not None:
+        ledger["isolation_requirement"] = args.isolation
+    if args.instructions_file is not None:
+        ledger["instructions_file"] = str(resolve_input(args.instructions_file, Path.cwd(), "instructions_file"))
+    if args.files is not None:
+        ledger["files"] = _abs_list(args.files, "files")
+    if args.required_files is not None:
+        ledger["required_files"] = _abs_list(args.required_files, "required_files")
+    if args.validation_evidence is not None:
+        ledger["validation_evidence"] = _abs_list(args.validation_evidence, "validation_evidence")
+    if args.user_check is not None:
+        ledger["user_check"] = _parse_json_arg(args.user_check, "user_check")
+    if args.delivery is not None:
+        ledger["delivery"] = _parse_json_arg(args.delivery, "delivery")
+    if args.budget is not None:
+        ledger["budget"] = _parse_json_arg(args.budget, "budget")
+
+    files = list(ledger["files"])
+    required_files = list(ledger["required_files"])
+    prior_findings = None
+    if args.prior_findings is not None:
+        prior_findings = str(resolve_input(args.prior_findings, Path.cwd(), "prior_findings_file"))
+        files = _append_unique_path(files, prior_findings)
+        required_files = _append_unique_path(required_files, prior_findings)
+
+    spec: dict[str, Any] = {
+        "review_kind": ledger["review_kind"],
+        "scope_id": ledger["scope_id"],
+        "isolation_requirement": ledger["isolation_requirement"],
+        "instructions_file": ledger["instructions_file"],
+        "files": files,
+        "required_files": required_files,
+    }
+    if ledger.get("validation_evidence"):
+        spec["validation_evidence"] = list(ledger["validation_evidence"])
+    if ledger.get("user_check") is not None:
+        spec["user_check"] = ledger["user_check"]
+    if ledger.get("delivery") is not None:
+        spec["delivery"] = ledger["delivery"]
+    if ledger.get("budget") is not None:
+        spec["budget"] = ledger["budget"]
+    if prior_findings is not None:
+        spec["prior_findings_file"] = prior_findings
+    if ledger.get("prior_returns", 0) > 0 or prior_findings is not None:
+        spec["prior_returns"] = ledger.get("prior_returns", 0)
+    if args.reassessment is not None:
+        spec["reassessment"] = _parse_json_arg(args.reassessment, "reassessment")
+    if ledger.get("goal_history"):
+        spec["goal_history"] = list(ledger["goal_history"])
+    last_pkg = ledger.get("last_package")
+    if last_pkg:
+        baseline = Path(last_pkg) / "snapshot.json"
+        if baseline.is_file():
+            spec["baseline_manifest"] = str(baseline)
+
+    spec_path = series_dir / f"round-{round_num}.spec.json"
+    output_dir = args.output or str(series_dir / f"round-{round_num}")
+    atomic_state(spec_path, spec)
+    prepare_args = argparse.Namespace(
+        spec=str(spec_path),
+        output=output_dir,
+        protocol_sha256=args.protocol_sha256,
+    )
+    prepared = prepare(prepare_args)
+    ledger["files"] = files
+    ledger["required_files"] = required_files
+    ledger["last_package"] = prepared["package"]
+    ledger.setdefault("rounds", []).append({
+        "round": round_num,
+        "package": prepared["package"],
+        "spec": str(spec_path),
+        "review_kind": spec["review_kind"],
+        "snapshot_id": prepared["snapshot_id"],
+        "verdict": None,
+        "receipt": None,
+    })
+    atomic_state(ledger_path, ledger)
+    return {**prepared, "series": str(series_dir), "round": round_num, "spec": str(spec_path)}
+
+
+def series_receive(args: argparse.Namespace) -> dict[str, Any]:
+    series_dir, ledger_path, ledger = _load_ledger(args.series_dir)
+    package = args.package or ledger.get("last_package")
+    if not package:
+        raise WorkflowError("no prepared package in series; pass --package or run series prepare")
+    state_output = args.state_output or str(series_dir / "acceptance.json")
+    receive_args = argparse.Namespace(
+        package=package,
+        result=args.result,
+        validation=args.validation,
+        code_review=args.code_review,
+        evidence=args.evidence,
+        accept_final=args.accept_final,
+        state_output=state_output,
+    )
+    received = receive(receive_args)
+    ledger["prior_returns"] = received["prior_returns"]
+    ledger["last_receipt"] = received["receipt"]
+    canonical_pkg = str(canonical_path(package))
+    for entry in reversed(ledger.get("rounds", [])):
+        if entry.get("package") == canonical_pkg:
+            entry["verdict"] = received["review_verdict"]
+            entry["receipt"] = received["receipt"]
+            break
+    if args.resolve_goal is not None:
+        target_row = None
+        target_index = None
+        history = ledger.get("goal_history", [])
+        for index in range(len(history) - 1, -1, -1):
+            item = history[index]
+            if item.get("goal") == args.resolve_goal and item.get("status") == "pending_review":
+                target_row = dict(item)
+                target_index = index
+                break
+        if target_row is None or target_index is None:
+            raise WorkflowError(f"no pending_review goal_history entry for goal: {args.resolve_goal}")
+        verdict = received["review_verdict"]
+        if verdict == "PASS" and args.validation == "PASS":
+            target_row["status"] = "passed"
+            target_row["receipt"] = received["receipt"]
+        elif verdict == "REQUEST_CHANGES":
+            target_row["status"] = "failed"
+            target_row.pop("receipt", None)
+        else:
+            target_row = None
+        if target_row is not None:
+            candidate = [dict(item) for item in history]
+            candidate[target_index] = target_row
+            goal_route({"review_kind": ledger["review_kind"], "goal_history": candidate})
+            ledger["goal_history"] = candidate
+    atomic_state(ledger_path, ledger)
+    return {**received, "series": str(series_dir)}
+
+
+def series_status(args: argparse.Namespace) -> dict[str, Any]:
+    series_dir, _, ledger = _load_ledger(args.series_dir)
+    route = None
+    if ledger.get("goal_history"):
+        route = goal_route({"review_kind": ledger["review_kind"], "goal_history": ledger["goal_history"]})
+    return {
+        "series": str(series_dir),
+        "scope_id": ledger["scope_id"],
+        "review_kind": ledger["review_kind"],
+        "prior_returns": ledger.get("prior_returns", 0),
+        "rounds": ledger.get("rounds", []),
+        "last_package": ledger.get("last_package"),
+        "last_receipt": ledger.get("last_receipt"),
+        "route": route,
+    }
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         print(json.dumps({"ready": False, "contract_error": f"invalid command line: {message}", "limitations": [LIMITATION]}, sort_keys=True))
@@ -924,6 +1256,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument('--unresolved-previews', type=int, default=0, help='Consecutive usable versions missing the same user goal')
     p.add_argument('--stalled-reviews', type=int, default=0, help='Consecutive corrections without progress on an unmet user goal')
     p.add_argument('--stop-triggered', action='store_true')
+    p = commands.add_parser('before-action', help='Recheck a review prerequisite immediately before compute or publish')
+    p.add_argument('package')
+    p.add_argument('--receipt', required=True)
+    p.add_argument('--action', required=True, choices=('compute', 'publish'))
+    p.add_argument('--authorized', action='store_true', help='Root confirms existing publication authorization')
     p = commands.add_parser('verify-delivery', help='Compare the user entry to a frozen release target')
     p.add_argument('package'); p.add_argument('--evidence', required=True); p.add_argument('--observed-version')
     p = commands.add_parser("prepare")
@@ -933,12 +1270,67 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--validation", required=True, choices=("PASS", "FAIL", "BLOCKED", "NOT_RUN"))
     p.add_argument("--code-review", choices=("PASS", "REQUEST_CHANGES", "BLOCKED", "NOT_REQUESTED"), default="NOT_REQUESTED")
     p.add_argument("--evidence", action="append", default=[]); p.add_argument("--accept-final", action="store_true"); p.add_argument("--state-output", required=True)
+    series = commands.add_parser("series", help="Manage a stateful multi-round review series ledger")
+    series_cmds = series.add_subparsers(dest="series_command", required=True)
+    sp = series_cmds.add_parser("init")
+    sp.add_argument("series_dir")
+    sp.add_argument("--scope-id", required=True)
+    sp.add_argument("--review-kind", required=True, choices=("code", "final"))
+    sp.add_argument("--isolation", required=True, choices=("ordinary", "strict"))
+    sp.add_argument("--instructions-file", required=True)
+    sp.add_argument("--files", nargs="+", required=True)
+    sp.add_argument("--required-files", nargs="+", required=True)
+    sp.add_argument("--validation-evidence", nargs="*")
+    sp.add_argument("--user-check")
+    sp.add_argument("--delivery")
+    sp.add_argument("--budget")
+    sp = series_cmds.add_parser("goal")
+    sp.add_argument("series_dir")
+    sp.add_argument("--goal", required=True)
+    sp.add_argument("--batch", required=True)
+    sp.add_argument("--owner", required=True, choices=("root", "worker"))
+    sp.add_argument("--status", required=True, choices=("initial", "failed", "pending_review", "replanned", "passed"))
+    sp.add_argument("--evidence", required=True)
+    sp.add_argument("--receipt")
+    sp.add_argument("--no-review-reason")
+    sp = series_cmds.add_parser("prepare")
+    sp.add_argument("series_dir")
+    sp.add_argument("--protocol-sha256", required=True)
+    sp.add_argument("--output")
+    sp.add_argument("--review-kind", choices=("code", "final"))
+    sp.add_argument("--isolation", choices=("ordinary", "strict"))
+    sp.add_argument("--instructions-file")
+    sp.add_argument("--files", nargs="+")
+    sp.add_argument("--required-files", nargs="+")
+    sp.add_argument("--validation-evidence", nargs="*")
+    sp.add_argument("--prior-findings")
+    sp.add_argument("--reassessment")
+    sp.add_argument("--user-check")
+    sp.add_argument("--delivery")
+    sp.add_argument("--budget")
+    sp = series_cmds.add_parser("receive")
+    sp.add_argument("series_dir")
+    sp.add_argument("--package")
+    sp.add_argument("--result", required=True)
+    sp.add_argument("--validation", required=True, choices=("PASS", "FAIL", "BLOCKED", "NOT_RUN"))
+    sp.add_argument("--code-review", choices=("PASS", "REQUEST_CHANGES", "BLOCKED", "NOT_REQUESTED"), default="NOT_REQUESTED")
+    sp.add_argument("--evidence", action="append", default=[])
+    sp.add_argument("--accept-final", action="store_true")
+    sp.add_argument("--state-output")
+    sp.add_argument("--resolve-goal")
+    sp = series_cmds.add_parser("status")
+    sp.add_argument("series_dir")
     args = parser.parse_args(argv)
     try:
         if args.command == "status":
             revisions = current_revisions()
             output = {**revisions, "refresh_requirement": "Read the planner entry and task-relevant protocol modules, then pass this protocol_sha256 to prepare; the token detects stale callers but does not prove it was read.", "host_enforcement": False, "limitations": [LIMITATION]}
+        elif args.command == 'before-action': output = before_action(args)
         elif args.command == 'verify-delivery': output = verify_delivery(args)
+        elif args.command == 'series':
+            handlers = {"init": series_init, "goal": series_goal, "prepare": series_prepare,
+                        "receive": series_receive, "status": series_status}
+            output = handlers[args.series_command](args)
         elif args.command == 'route' and args.history is not None:
             if args.owner is not None or args.failed_fixes is not None:
                 raise WorkflowError('do not override history with manual counts')

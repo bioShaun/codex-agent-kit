@@ -708,6 +708,12 @@ command = "echo inline-stop"
         self.assert_managed_command(
             reviewer[0]["hooks"][0]["command"], installer.REVIEWER_HOOK_SCRIPT)
 
+    def test_default_install_enables_hooks_feature_and_installs_common_helper(self):
+        self.install()
+        config = tomllib.loads((self.target / "config.toml").read_text())
+        self.assertIs(config["features"]["hooks"], True)
+        self.assertTrue((self.target / "_kit_common.py").is_file())
+
 
 
 if __name__ == "__main__":

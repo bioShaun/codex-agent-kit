@@ -13,6 +13,8 @@ parser.add_argument("--timeout", type=float, required=True)
 parser.add_argument("--grace", type=float, default=10.0)
 parser.add_argument("command", nargs=argparse.REMAINDER)
 args = parser.parse_args()
+if args.command and args.command[0] == "--":
+    args.command = args.command[1:]
 if not args.command:
     parser.error("command is required")
 if not math.isfinite(args.timeout) or args.timeout <= 0:

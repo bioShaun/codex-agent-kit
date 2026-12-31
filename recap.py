@@ -3,19 +3,42 @@ import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import runpy
 import sqlite3
+import sys
 import tempfile
 from typing import NamedTuple
 
 
 ROOT = Path(__file__).resolve().parent
 TZ = timezone(timedelta(hours=8))
-METRICS = runpy.run_path(str(ROOT / 'bundle/work-package-metrics.py'))
+
+
+def _load_metrics_module():
+    path = ROOT / 'bundle/work-package-metrics.py'
+    spec = importlib.util.spec_from_file_location('_work_package_metrics', path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'无法加载 {path}')
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+_METRICS_MOD = _load_metrics_module()
+METRICS = {
+    'thread_kind': _METRICS_MOD.thread_kind,
+    'token_counts': _METRICS_MOD.token_counts,
+    'MetricsError': _METRICS_MOD.MetricsError,
+}
 TEMPLATE = '## 本轮总结\n\n## 下一轮计划\n'
 ORIGINS = {'初始遗漏', '修复不完整', '修复引入', '范围变化', '无法确定'}
 PRIORITY = re.compile(r'^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?\[?(P[0-3])(?=\]|\*\*|[ :：·｜|]|$)')
@@ -95,17 +118,36 @@ def role_of(meta):
     return meta.get('agent_role') or spawn.get('agent_role') or 'delegated'
 
 
-def read_thread(path, begin, end, stats, starts, results, pending):
+def read_thread(path, begin, end, stats, starts, results, pending, warnings):
     with path.open(encoding='utf-8') as stream:
-        first = json.loads(next(stream))
-        if first['type'] != 'session_meta':
-            raise ValueError(f'缺少 session_meta: {path.name}')
+        first_line = next(stream, None)
+        if first_line is None:
+            warnings['skipped_rollouts'].append({'path': path.name, 'reason': 'empty'})
+            return
+        try:
+            first = json.loads(first_line)
+        except json.JSONDecodeError:
+            warnings['skipped_rollouts'].append({'path': path.name, 'reason': 'invalid_header'})
+            return
+        if not isinstance(first, dict) or first.get('type') != 'session_meta' or not isinstance(first.get('payload'), dict):
+            warnings['skipped_rollouts'].append({'path': path.name, 'reason': 'missing_session_meta'})
+            return
         meta = first['payload']
         ident, role = meta['id'], role_of(meta)
         counts, seen, usage, calls = Counter(), {}, Counter(), {}
+        partial_turns = set()
         completed = []
-        for line in stream:
-            event = json.loads(line)
+        for line_no, line in enumerate(stream, 2):
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                warnings['partial_lines'].append({'path': path.name, 'line': line_no})
+                continue
+            if not isinstance(event, dict) or not isinstance(event.get('payload'), dict):
+                warnings['partial_lines'].append({'path': path.name, 'line': line_no})
+                continue
             stamp = parse(event['timestamp'])
             if stamp >= end:
                 continue
@@ -132,6 +174,8 @@ def read_thread(path, begin, end, stats, starts, results, pending):
                     counts.update(requests=1, input=u['input_tokens'], output=u['output_tokens'],
                                   uncached=u['uncached_input_tokens'])
                     usage[turn] += u['uncached_input_tokens']
+                elif turn is not None:
+                    partial_turns.add(turn)
                 continue
             if stamp < begin:
                 continue
@@ -167,7 +211,8 @@ def read_thread(path, begin, end, stats, starts, results, pending):
             if kind == 'agent_message' and 'FINAL_ANSWER' in str(x.get('content', [])[:1]):
                 counts['returned'] += 1
         for root, phase, stamp, turn, verdict, labels in completed:
-            results[root, phase].append(Review(stamp, ident, verdict, usage.get(turn), *labels))
+            uncached = None if turn in partial_turns else usage.get(turn)
+            results[root, phase].append(Review(stamp, ident, verdict, uncached, *labels))
         if counts:
             counts['active'] = 1
             stats[role].update(counts)
@@ -202,16 +247,21 @@ def sequence(root, phase, group, starts):
 def collect(home, begin, end):
     db = home.resolve() / 'state_5.sqlite'
     stats, starts, results, pending = defaultdict(Counter), set(), defaultdict(list), {}
+    warnings = {'skipped_rollouts': [], 'partial_lines': []}
     with sqlite3.connect(db.as_uri() + '?mode=ro', uri=True) as con:
         paths = {Path(row[0]).resolve() for row in con.execute(
             'SELECT rollout_path FROM threads WHERE updated_at >= ?', (int(begin.timestamp()),))}
     con.close()
     for path in sorted(paths):
-        read_thread(path, begin, end, stats, starts, results, pending)
+        if not path.is_file() or path.stat().st_size == 0:
+            warnings['skipped_rollouts'].append({'path': path.name, 'reason': 'missing_or_empty'})
+            continue
+        read_thread(path, begin, end, stats, starts, results, pending, warnings)
     groups = list(sequences(results, starts))
     closed = [g for g in groups if g['status'] == 'closed']
     data = dict(since=begin.isoformat(), until=end.isoformat(), roles=stats, reviews=groups,
                 pending=[dict(thread=i, role=r, started=t) for (i, _), (r, t) in pending.items()],
+                warnings=warnings,
                 summary=dict(closed=len(closed), first_pass=sum(g['rounds']==1 for g in closed),
                              within_two=sum(g['rounds']<=2 for g in closed),
                              cross_window=sum(g['status']=='cross_window' for g in groups),

@@ -160,3 +160,27 @@ class AstraModeTests(unittest.TestCase):
         path.write_text(json.dumps({"hooks": hooks}))
         with self.assertRaisesRegex(ValueError, "Local edit"):
             install.plan(self.home)
+
+    def test_session_id_formats_safepath_and_stale_marker_cleanup(self):
+        import time
+        self.deploy()
+        handler = self.hooks["UserPromptSubmit"][-1]["hooks"][0]
+        env = dict(os.environ, PYTHONSAFEPATH="1")
+        sid = "urn:codex:sess.1"
+        result = subprocess.run(
+            shlex.split(handler["command"]),
+            input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": "astra off"}),
+            text=True, capture_output=True, cwd=self.home, env=env, check=True,
+        )
+        self.assertIn("OFF", json.loads(result.stdout)["systemMessage"])
+        self.assertIn("失败", self.prompt("astra off", "a..b")["systemMessage"])
+        mode_dir = self.home / ".astra-mode"
+        stale = mode_dir / "old-session.off"
+        fresh = mode_dir / "fresh-session.off"
+        stale.mkdir()
+        fresh.mkdir()
+        old_time = time.time() - 31 * 86400
+        os.utime(stale, (old_time, old_time))
+        self.prompt("astra on", sid)
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())

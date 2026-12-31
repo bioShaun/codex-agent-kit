@@ -17,10 +17,28 @@ hook must not prevent Reviewer from starting.
 
 from __future__ import annotations
 
+import importlib.util
 import json
+from pathlib import Path
 import sys
 
-from astra_mode import disabled
+
+def _load_disabled():
+    path = Path(__file__).resolve().with_name("astra_mode.py")
+    spec = importlib.util.spec_from_file_location("_astra_mode", path)
+    if spec is None or spec.loader is None:
+        return lambda _event: False
+    mod = importlib.util.module_from_spec(spec)
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = prev
+    return mod.disabled
+
+
+disabled = _load_disabled()
 
 REVIEWER_AGENT_TYPE = "astra_reviewer"
 

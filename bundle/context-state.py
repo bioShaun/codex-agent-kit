@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,24 @@ BUDGETS = dict(zip(FIELDS, (350, 600, 500, 400, 250, 250, 250)))
 
 class StateError(ValueError):
     pass
+
+
+def _load_validate_session_id():
+    common_path = Path(__file__).resolve().with_name("_kit_common.py")
+    spec = importlib.util.spec_from_file_location("_kit_common", common_path)
+    if spec is None or spec.loader is None:
+        raise StateError(f"missing shared helper: {common_path}")
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module.validate_session_id
+
+
+_validate_session_id = _load_validate_session_id()
 
 
 def check_path(path: Path) -> None:
@@ -114,9 +133,7 @@ def host_id() -> str:
 
 def session_id(value: str | None) -> str:
     result = value or os.environ.get("CODEX_THREAD_ID", "")
-    if not isinstance(result, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}", result):
-        raise StateError("provide --session or a valid CODEX_THREAD_ID")
-    return result
+    return _validate_session_id(result, "provide --session or a valid CODEX_THREAD_ID", StateError)
 
 
 def task_id(value: str) -> str:
@@ -218,7 +235,7 @@ def input_fields(name: str) -> dict:
 
 
 def bootstrap() -> str:
-    command = shlex.join([sys.executable, str(Path(__file__).resolve())])
+    command = shlex.join(["python3", str(Path(__file__).resolve())])
     return ("[codex-agent-kit context recovery] 仅长程任务需要状态文件。"
             f"阅读 {Path(__file__).resolve().parent / 'protocols/context-recovery.md'}；"
             f"用 {command} init --task TASK --from-file CHECKPOINT.json 显式绑定当前会话，"
@@ -232,7 +249,9 @@ def hook() -> dict:
         if len(raw) > 65536:
             raise StateError("hook input is too large")
         event = json.loads(raw)
-        if not isinstance(event, dict) or event.get("hook_event_name") != "SessionStart":
+        if not isinstance(event, dict) or event.get("agent_type") or event.get("agent_id"):
+            return {}
+        if event.get("hook_event_name") != "SessionStart":
             return {}
         if event.get("source") not in ("startup", "resume", "compact"):
             return {}

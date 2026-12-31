@@ -33,10 +33,28 @@ documented "success, leave the call alone" result.
 
 from __future__ import annotations
 
+import importlib.util
 import json
+from pathlib import Path
 import sys
 
-from astra_mode import disabled
+
+def _load_disabled():
+    path = Path(__file__).resolve().with_name("astra_mode.py")
+    spec = importlib.util.spec_from_file_location("_astra_mode", path)
+    if spec is None or spec.loader is None:
+        return lambda _event: False
+    mod = importlib.util.module_from_spec(spec)
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = prev
+    return mod.disabled
+
+
+disabled = _load_disabled()
 
 # Exact tool_name observed on Codex 0.160.1 multi_agent_v2. Not a prefix and
 # not the documented Agent alias, which did not match in that test.

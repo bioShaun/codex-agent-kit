@@ -77,3 +77,16 @@ class BoundedTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-c", launcher, sys.executable, WATCHDOG,
                                  "--timeout", "1", sys.executable, "-c", command], timeout=5)
         self.assertEqual(result.returncode, 7)
+
+    def test_double_dash_separator_is_supported(self):
+        ok = subprocess.run(
+            [sys.executable, WATCHDOG, "--timeout", "2", "--", sys.executable, "-c", "print('ok')"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.strip(), "ok")
+        empty = subprocess.run(
+            [sys.executable, WATCHDOG, "--timeout", "2", "--"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(empty.returncode, 2)

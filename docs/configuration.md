@@ -6,7 +6,7 @@
 
 本机资源策略由用户级及项目级 `AGENTS.md` 维护，包括调度工具（如 `slot`）、重任务的时间/内存阈值、日志要求和临时目录限制。`bundle/astra-planner.md` 与角色配置只规定遵守适用规则及在 TaskSpec 中传递规则的责任，不重复固化某台机器的策略。适用规则要求的工具缺失时，应注明规则来源并报告相关检查尚未执行。
 
-协议入口和 `protocols/manifest.json` 所列专项文档里的 `@@CODEX_HOME@@` 表示实际安装路径，`@@CODEX_HOME_SHELL@@` 表示适合 shell 参数的引用形式；安装时替换。Bash launcher 的调用方式保持不变；`review-workflow.py` 的协议版本校验覆盖清单、入口和全部专项文件。调度协议中的历史验证记录仅是配置源的历史，迁移到新机器后须重新验证运行时行为。
+协议入口和 `protocols/manifest.json` 所列专项文档里的 `@@CODEX_HOME@@` 表示实际安装路径，`@@CODEX_HOME_SHELL@@` 表示适合 shell 参数的引用形式；安装时替换。`bundle/delegation-entry.md` 与 `bundle/delivery-scope.md` 分别是全局指令两个受管区块的模板。`_kit_common.py` 提供共享的严格 JSON、会话 ID 校验和安全的相邻模块加载（免疫 `PYTHONSAFEPATH=1`）。Bash launcher 的调用方式保持不变；`review-workflow.py` 的协议版本校验覆盖清单、入口和全部专项文件。Codex 版本源码核对与历史实测见 [宿主兼容性与历史实测记录](codex-host-notes.md)。
 
 当前设置依据本机已安装配置提取，未承诺适配所有 Codex 版本。项目级配置可以覆盖用户级配置；同名角色也可能被覆盖。核对实际运行时元数据，不能仅凭角色自述认定模型或权限已生效。
 
@@ -43,4 +43,4 @@ Astra ON 时，角色选择和审查流程遵循以下规则。
 - 等待遵循宿主工具下限，避免会被自动抬高的短等待；剩余 hard 预算不足最小等待时进入截止处理。
 - 在既有工作包记录中区分初审、修复/补证复审、范围变化及格式更正，记录实际模型、结果、耗时和 usage。字段未知就记未知，不把完成状态或审查次数当作通过率和返工率。
 
-完整要求见 bundle/protocols/delegation.md、tasks.md 和 review.md；这些是协议约定，未新增宿主强制校验或遥测采集器。安装后新主会话加载角色变更；已有会话按入口的协议刷新规则处理。
+完整要求见 bundle/protocols/delegation.md、tasks.md 和 review.md；这些是协议约定，未新增宿主强制校验或遥测采集器。安装后新主会话加载角色变更；已有会话按入口的协议刷新规则处理。`bundle/config.toml` 已声明 `[features] hooks = true`，默认安装即启用 hooks 功能。

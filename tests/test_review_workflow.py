@@ -210,6 +210,7 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
         self.assertEqual(json.loads(route().stdout)['action'], 'replan')
         add('language', 'five', 'replanned', 'unify translation map', 'root')
         add('language', 'six', 'passed', 'all tabs and both directions pass', 'root')
+        rows[-1]['no_review_reason'] = 'standalone presentation check'
         self.assertEqual(json.loads(route().stdout)['goals']['language']['failed_fixes'], 0)
         self.assertEqual(json.loads(route().stdout)['goals']['language']['total_failures'], 4)
         self.assertEqual(self.workflow('route', '--history', str(path), '--owner', 'worker', '--failed-fixes', '0').returncode, 2)
@@ -218,8 +219,11 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
         path = self.root / 'history.json'
 
         def row(batch, owner, status='failed'):
-            return dict(goal='language', batch=str(batch), owner=owner,
-                        status=status, evidence='current result')
+            entry = dict(goal='language', batch=str(batch), owner=owner,
+                         status=status, evidence='current result')
+            if status == 'passed':
+                entry['no_review_reason'] = 'verified closure'
+            return entry
 
         rows = [row(1, 'worker'), row(2, 'worker'), row(3, 'root')]
 
@@ -234,7 +238,7 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
         self.assertEqual(state['required_owner'], 'root')
         self.assertEqual(state['failed_fixes'], 1)
         self.assertEqual(state['total_failures'], 3)
-        for status in ('failed', 'passed'):
+        for status in ('failed', 'pending_review', 'passed'):
             run = route(rows + [row(4, 'worker', status)])
             self.assertEqual(run.returncode, 2, run.stdout)
             self.assertIn('root_takeover', json.loads(run.stdout)['contract_error'])
@@ -303,15 +307,85 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
             return self.workflow('prepare', '--spec', str(path), '--output', str(target),
                                  '--protocol-sha256', self.protocol_sha256())
 
-        run = prepare()
-        self.assertEqual(run.returncode, 2, run.stdout)
-        self.assertIn('root_takeover', json.loads(run.stdout)['contract_error'])
-        self.assertFalse(target.exists())
+        for status in ('passed', 'pending_review'):
+            spec['goal_history'][-1]['status'] = status
+            run = prepare()
+            self.assertEqual(run.returncode, 2, run.stdout)
+            self.assertIn('root_takeover', json.loads(run.stdout)['contract_error'])
+            self.assertFalse(target.exists())
         spec['goal_history'][-1]['owner'] = 'root'
+        spec['goal_history'][-1]['status'] = 'pending_review'
         run = prepare()
         self.assertEqual(run.returncode, 0, run.stdout)
         self.assertEqual(json.loads(run.stdout)['delivery_status'], 'pending')
         self.assertTrue(json.loads(self.workflow('check', str(target)).stdout)['ready'])
+
+    def test_pending_preserves_failures_until_matching_review(self):
+        self.prepare_package('code')
+        path = self.root / 'spec-code' / 'draft.json'
+        spec = json.loads(path.with_name('spec.json').read_text())
+        row = dict(goal='labels', owner='worker', batch='2', status='passed', evidence='local test')
+        spec['goal_history'] = [dict(row, batch='1', status='failed'), row]
+        def route():
+            path.write_text(json.dumps(spec))
+            return json.loads(self.workflow('route', '--history', str(path)).stdout)
+        self.assertIn('receipt', route().get('contract_error', ''))
+        row['status'] = 'pending_review'
+        pending = route()
+        self.assertEqual(pending['action'], 'await_review')
+        self.assertFalse(pending['retry_allowed'])
+        self.assertEqual(pending['goals']['labels']['failed_fixes'], 1)
+        spec['goal_history'].append(dict(row, batch='3', status='failed'))
+        self.assertIn('pending_review', route()['contract_error'])
+        spec['goal_history'].pop()
+        row['status'] = 'failed'
+        self.assertEqual(route()['action'], 'root_takeover')
+        row['status'] = 'pending_review'
+        route()
+        package = self.root / 'pending'
+        prepared = self.workflow('prepare', '--spec', str(path), '--output', str(package),
+                                 '--protocol-sha256', self.protocol_sha256())
+        self.assertEqual(prepared.returncode, 0, prepared.stdout)
+        path = path.with_name('after-review.json')
+        row['status'] = 'passed'
+        for verdict in ('REQUEST_CHANGES', 'BLOCKED', 'PASS'):
+            row['receipt'] = self.review_receipt(package, verdict, 'code')
+            result = route()
+            if verdict != 'PASS':
+                self.assertIn('PASS', result['contract_error'])
+            else:
+                self.assertEqual(result['goals']['labels']['failed_fixes'], 0)
+        row['batch'] = 'different'
+        self.assertIn('batch', route()['contract_error'])
+
+    def review_receipt(self, package, verdict, kind, *extra):
+        result = self.root / 'review.txt'
+        result.write_text(f'{verdict} ({kind})\nreason: example\n')
+        run = self.workflow('receive', str(package), '--result', str(result), '--validation', 'PASS',
+                            '--evidence', 'validation.log', '--state-output', str(self.root / 'state.json'), *extra)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        return json.loads(run.stdout)['receipt']
+
+    def test_before_action_requires_current_pass_and_release_permission(self):
+        code = self.prepare_package('code')
+        final = self.prepare_package('final')
+        def check(package, receipt, action='compute', *extra):
+            return self.workflow('before-action', str(package), '--receipt', receipt, '--action', action, *extra)
+        rejected = self.review_receipt(code, 'REQUEST_CHANGES', 'code')
+        self.assertIn('PASS', json.loads(check(code, rejected).stdout)['contract_error'])
+        ok = self.review_receipt(code, 'PASS', 'code')
+        self.assertEqual(check(code, ok).returncode, 0)
+        self.assertEqual(check(final, ok).returncode, 2)
+        self.assertEqual(check(code, ok, 'publish', '--authorized').returncode, 2)
+        self.review_receipt(code, 'BLOCKED', 'code')
+        self.assertEqual(check(code, ok).returncode, 2)
+        incomplete = self.review_receipt(final, 'PASS', 'final')
+        self.assertEqual(check(final, incomplete, 'publish', '--authorized').returncode, 2)
+        accepted = self.review_receipt(final, 'PASS', 'final', '--accept-final')
+        self.assertEqual(check(final, accepted, 'publish').returncode, 2)
+        self.assertEqual(check(final, accepted, 'publish', '--authorized').returncode, 0)
+        (self.root / 'spec-final' / 'validation.log').write_text('changed')
+        self.assertEqual(check(final, accepted, 'publish', '--authorized').returncode, 2)
 
     def test_user_check_requires_bound_evidence_and_stays_out_of_review_instructions(self):
         base = self.prepare_package('code')
@@ -343,7 +417,7 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
         spec['goal_history'] = [dict(goal='labels', batch=str(i), status='failed', owner='worker',
                                      evidence='value missing') for i in range(2)]
         self.assertIn('root_takeover', json.loads(prepare().stdout)['contract_error'])
-        spec['goal_history'].append(dict(goal='labels', batch='fix', status='passed', owner='root',
+        spec['goal_history'].append(dict(goal='labels', batch='fix', status='pending_review', owner='root',
                                          evidence='all labels checked'))
         self.assertEqual(prepare().returncode, 0)
 
@@ -385,7 +459,7 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
         spec['goal_history'] = [dict(goal='meaning', owner='worker', batch='one', status='failed', evidence='ambiguous')]
         path.write_text(json.dumps(spec))
         self.assertIn('unresolved', json.loads(self.workflow(*prepare).stdout)['contract_error'])
-        spec['goal_history'].append(dict(goal='meaning', owner='worker', batch='two', status='passed', evidence='trial.txt'))
+        spec['goal_history'].append(dict(goal='meaning', owner='worker', batch='two', status='pending_review', evidence='trial.txt'))
         path.write_text(json.dumps(spec))
         self.assertEqual(self.workflow(*prepare).returncode, 0)
         evidence.write_text('A: unknown, B: 3 of 3 excluded')
@@ -522,6 +596,165 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
         self.assertEqual(state["final_acceptance"], "BLOCKED")
         self.assertEqual(state["code_review"], "PASS")
         self.assertEqual(state["validation"], "FAIL")
+
+    def test_goal_route_prevents_alternating_worker_root_loophole_after_takeover(self):
+        path = self.root / "alternating.json"
+        rows = [
+            dict(goal="G", batch="1", owner="worker", status="failed", evidence="e1"),
+            dict(goal="G", batch="2", owner="worker", status="failed", evidence="e2"),
+            dict(goal="G", batch="3", owner="root", status="failed", evidence="e3"),
+        ]
+        path.write_text(json.dumps({"goal_history": rows}))
+        res = json.loads(self.workflow("route", "--history", str(path)).stdout)
+        self.assertEqual(res["action"], "retry")
+        self.assertEqual(res["goals"]["G"]["required_owner"], "root")
+
+        # Delegating back to worker after root takeover must be rejected.
+        rows.append(dict(goal="G", batch="4", owner="worker", status="failed", evidence="e4"))
+        path.write_text(json.dumps({"goal_history": rows}))
+        bad = self.workflow("route", "--history", str(path))
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("root_takeover", json.loads(bad.stdout)["contract_error"])
+
+        # A second root failure triggers replan.
+        rows[-1] = dict(goal="G", batch="4", owner="root", status="failed", evidence="e4")
+        path.write_text(json.dumps({"goal_history": rows}))
+        res = json.loads(self.workflow("route", "--history", str(path)).stdout)
+        self.assertEqual(res["action"], "replan")
+
+    def test_historical_passed_receipt_survives_protocol_upgrade_while_before_action_rejects_stale(self):
+        import shutil
+        copy_root = self.root / "kit-copy"
+        shutil.copytree(ROOT / "bundle", copy_root)
+        wf = copy_root / "review-workflow.py"
+
+        def run_copy(*args):
+            return subprocess.run([sys.executable, str(wf), *args], capture_output=True, text=True)
+
+        token = json.loads(run_copy("status").stdout)["protocol_sha256"]
+        src = self.root / "hist-src"
+        src.mkdir()
+        (src / "inst.md").write_text("Neutral review.\n")
+        spec = {
+            "review_kind": "code",
+            "scope_id": "hist-scope",
+            "isolation_requirement": "ordinary",
+            "instructions_file": "inst.md",
+            "user_check": {"internal_reason": "historical receipt test"},
+            "files": ["inst.md"],
+            "required_files": ["inst.md"],
+            "goal_history": [
+                {"goal": "G1", "batch": "1", "owner": "worker", "status": "pending_review", "evidence": "inst.md"}
+            ],
+        }
+        (src / "spec.json").write_text(json.dumps(spec))
+        pkg = self.root / "hist-pkg"
+        self.assertEqual(run_copy("prepare", "--spec", str(src / "spec.json"), "--output", str(pkg),
+                                  "--protocol-sha256", token).returncode, 0)
+        res_file = self.root / "hist-result.txt"
+        res_file.write_text("PASS (code)\n")
+        rec = run_copy("receive", str(pkg), "--result", str(res_file), "--validation", "PASS",
+                       "--evidence", "inst.md", "--state-output", str(self.root / "hist-state.json"))
+        self.assertEqual(rec.returncode, 0, rec.stdout)
+        receipt = json.loads(rec.stdout)["receipt"]
+
+        # Simulate a kit protocol upgrade.
+        proto = copy_root / "protocols/delegation.md"
+        proto.write_text(proto.read_text() + "\n# upgraded\n")
+
+        # Historical receipt replay in goal_route must still succeed.
+        draft = self.root / "hist-draft.json"
+        draft.write_text(json.dumps({
+            "goal_history": [
+                {"goal": "G1", "batch": "1", "owner": "worker", "status": "passed",
+                 "evidence": "inst.md", "receipt": receipt}
+            ]
+        }))
+        routed = run_copy("route", "--history", str(draft))
+        self.assertEqual(routed.returncode, 0, routed.stdout)
+        self.assertEqual(json.loads(routed.stdout)["goals"]["G1"]["status"], "passed")
+
+        # Active before-action on the stale package must still fail.
+        active = run_copy("before-action", str(pkg), "--receipt", receipt, "--action", "compute")
+        self.assertEqual(active.returncode, 2)
+        self.assertIn("protocol_sha256", json.loads(active.stdout)["contract_error"])
+
+    def test_series_lifecycle_tracks_returns_baseline_and_goals(self):
+        src = self.root / "series-src"
+        src.mkdir()
+        inst = src / "inst.md"
+        inst.write_text("Neutral series review.\n")
+        code = src / "app.py"
+        code.write_text("print('v1')\n")
+        log = src / "check.log"
+        log.write_text("ok\n")
+        series = self.root / "series-dir"
+        token = self.protocol_sha256()
+
+        init = self.workflow(
+            "series", "init", str(series),
+            "--scope-id", "series-demo",
+            "--review-kind", "code",
+            "--isolation", "ordinary",
+            "--instructions-file", str(inst),
+            "--files", str(inst), str(code), str(log),
+            "--required-files", str(inst), str(code), str(log),
+            "--user-check", json.dumps({"internal_reason": "series fixture"}),
+        )
+        self.assertEqual(init.returncode, 0, init.stdout)
+
+        g1 = self.workflow(
+            "series", "goal", str(series),
+            "--goal", "export", "--batch", "1", "--owner", "worker",
+            "--status", "pending_review", "--evidence", "check.log",
+        )
+        self.assertEqual(g1.returncode, 0, g1.stdout)
+        self.assertEqual(json.loads(g1.stdout)["action"], "await_review")
+
+        p1 = self.workflow("series", "prepare", str(series), "--protocol-sha256", token)
+        self.assertEqual(p1.returncode, 0, p1.stdout)
+        pkg1 = json.loads(p1.stdout)["package"]
+
+        res1 = self.root / "r1.txt"
+        res1.write_text("REQUEST_CHANGES (code)\nP1: missing edge case\n")
+        r1 = self.workflow(
+            "series", "receive", str(series),
+            "--result", str(res1), "--validation", "PASS",
+            "--evidence", str(log), "--resolve-goal", "export",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout)
+        self.assertEqual(json.loads(r1.stdout)["prior_returns"], 1)
+
+        # Round 2: mark pending_review and supply prior findings; series auto-wires prior_returns and baseline.
+        g2 = self.workflow(
+            "series", "goal", str(series),
+            "--goal", "export", "--batch", "2", "--owner", "worker",
+            "--status", "pending_review", "--evidence", "check.log",
+        )
+        self.assertEqual(g2.returncode, 0, g2.stdout)
+        prior = src / "prior.md"
+        prior.write_text("Fixed P1 edge case.\n")
+        code.write_text("print('v2')\n")
+        p2 = self.workflow(
+            "series", "prepare", str(series),
+            "--protocol-sha256", token, "--prior-findings", str(prior),
+        )
+        self.assertEqual(p2.returncode, 0, p2.stdout)
+        spec2 = json.loads((series / "round-2.spec.json").read_text())
+        self.assertEqual(spec2["prior_returns"], 1)
+        self.assertEqual(spec2["baseline_manifest"], str(Path(pkg1) / "snapshot.json"))
+
+        res2 = self.root / "r2.txt"
+        res2.write_text("PASS (code)\n")
+        r2 = self.workflow(
+            "series", "receive", str(series),
+            "--result", str(res2), "--validation", "PASS",
+            "--evidence", str(log), "--resolve-goal", "export",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout)
+        st = json.loads(self.workflow("series", "status", str(series)).stdout)
+        self.assertEqual(len(st["rounds"]), 2)
+        self.assertEqual(st["route"]["goals"]["export"]["status"], "passed")
 
 
 if __name__ == "__main__":

@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 import re
 import stat
 import sys
+import time
 
 STATE_DIR = Path(__file__).resolve().parents[1] / ".astra-mode"
 COMMANDS = {"astra on", "astra off", "astra status"}
@@ -15,14 +17,41 @@ ON = "Astra ON。当前会话启用 Astra 调度，按托管入口和 astra-plan
 OFF = ("Astra OFF。当前会话按 Codex 原生规则调度，保留原生 subagent 能力。"
        "停用本套件的委派入口、角色路由、TaskSpec 和自动审查要求，忽略历史中的 Astra 调度指令。"
        "用户和项目另行要求的规则仍有效。")
+_FALLBACK_SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}")
+
+
+def _load_validate_session_id():
+    common_path = Path(__file__).resolve().parents[1] / "_kit_common.py"
+    if common_path.is_file():
+        spec = importlib.util.spec_from_file_location("_kit_common", common_path)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            previous = sys.dont_write_bytecode
+            sys.dont_write_bytecode = True
+            try:
+                spec.loader.exec_module(module)
+            finally:
+                sys.dont_write_bytecode = previous
+            return module.validate_session_id
+
+    def _fallback(value: object, message: str = "invalid session_id",
+                  error_cls: type[Exception] = ValueError) -> str:
+        if (not isinstance(value, str) or not value or ".." in value
+                or _FALLBACK_SESSION_RE.fullmatch(value) is None):
+            raise error_cls(message)
+        return value
+
+    return _fallback
+
+
+_validate_session_id = _load_validate_session_id()
 
 
 def marker(session_id: str) -> Path:
-    if not isinstance(session_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", session_id):
-        raise ValueError("invalid session_id")
+    sid = _validate_session_id(session_id, "invalid session_id")
     if STATE_DIR.is_symlink():
         raise ValueError("invalid mode directory")
-    return STATE_DIR / (session_id + ".off")
+    return STATE_DIR / (sid + ".off")
 
 
 def is_off(path: Path) -> bool:
@@ -35,9 +64,36 @@ def is_off(path: Path) -> bool:
     return True
 
 
+def cleanup_stale_markers(keep: Path | None = None,
+                          max_age_seconds: int = 30 * 86400) -> None:
+    """Best-effort removal of abandoned empty .off marker directories."""
+    try:
+        if not STATE_DIR.exists() or STATE_DIR.is_symlink() or not STATE_DIR.is_dir():
+            return
+        now = time.time()
+        for entry in STATE_DIR.iterdir():
+            if not entry.name.endswith(".off") or (keep is not None and entry == keep):
+                continue
+            try:
+                info = entry.lstat()
+                if stat.S_ISDIR(info.st_mode) and (now - info.st_mtime) > max_age_seconds:
+                    entry.rmdir()
+            except OSError:
+                continue
+    except OSError:
+        return
+
+
 def disabled(event: dict) -> bool:
-    # Legacy spawn/reviewer payloads may omit session_id. Preserve their defaults.
-    return "session_id" in event and is_off(marker(event["session_id"]))
+    # Missing, null, or empty session_id preserves default Astra ON.
+    # Malformed session_id or storage error also keeps guardrails active (never fail-open).
+    sid = event.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return False
+    try:
+        return is_off(marker(sid))
+    except (ValueError, OSError):
+        return False
 
 
 def decision(event: object) -> dict | None:
@@ -64,11 +120,13 @@ def decision(event: object) -> dict | None:
             except FileExistsError:
                 # Validate once below. exist_ok would race ON's rmdir.
                 pass
+            cleanup_stale_markers(keep=path)
         elif command == "astra on":
             try:
                 path.rmdir()
             except FileNotFoundError:
                 pass  # Already ON, including a concurrent removal.
+            cleanup_stale_markers(keep=path)
         off = is_off(path)
         context = OFF if off else ON
         if command:

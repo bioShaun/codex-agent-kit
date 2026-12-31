@@ -187,6 +187,33 @@ class ContextRecoveryTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("busy", result.stderr)
 
+    def test_hook_ignores_subagent_events(self):
+        self.init()
+        for source in ("startup", "compact"):
+            for extra in ({"agent_type": "astra_evaluator"}, {"agent_id": "sub-1"}):
+                with self.subTest(source=source, extra=extra):
+                    result = self.cli("hook", data={
+                        "hook_event_name": "SessionStart",
+                        "source": source,
+                        "session_id": "session-a",
+                        "cwd": str(self.project),
+                        **extra,
+                    })
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), {})
+
+    def test_bootstrap_uses_portable_python3(self):
+        context = self.hook("unbound-session")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("python3 ", context)
+        if Path(sys.executable).name != "python3":
+            self.assertNotIn(sys.executable, context)
+
+    def test_session_id_rejects_dotdot(self):
+        result = self.cli("init", "--task", "bad-sid", "--from-file", "-",
+                          data=self.fields, session="a..b")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CODEX_THREAD_ID", result.stderr)
+
 
 class ContextInstallTests(unittest.TestCase):
     def setUp(self):

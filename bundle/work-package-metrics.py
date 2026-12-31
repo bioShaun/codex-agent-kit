@@ -4,6 +4,7 @@
 import argparse
 from collections import defaultdict
 from datetime import datetime
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -19,23 +20,26 @@ class MetricsError(Exception):
     pass
 
 
-def strict_json(contents, label):
-    def unique_pairs(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise MetricsError(f"duplicate JSON key {key!r} in {label}")
-            result[key] = value
-        return result
-
-    def invalid_constant(value):
-        raise MetricsError(f"nonstandard JSON constant {value} in {label}")
-
+def _load_common():
+    path = Path(__file__).resolve().with_name("_kit_common.py")
+    spec = importlib.util.spec_from_file_location("_kit_common", path)
+    if spec is None or spec.loader is None:
+        raise MetricsError(f"missing shared helper: {path}")
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
-        return json.loads(contents, object_pairs_hook=unique_pairs,
-                          parse_constant=invalid_constant)
-    except (ValueError, UnicodeError) as exc:
-        raise MetricsError(f"invalid JSON in {label}") from exc
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+_COMMON = _load_common()
+
+
+def strict_json(contents, label):
+    return _COMMON.load_strict_json(contents, label, MetricsError)
 
 
 def require(condition, message):

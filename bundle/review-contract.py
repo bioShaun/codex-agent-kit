@@ -52,34 +52,27 @@ class ContractError(ValueError):
     pass
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ContractError(f"duplicate JSON key: {key}")
-        result[key] = value
-    return result
+def _load_common():
+    path = Path(__file__).resolve().with_name("_kit_common.py")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_kit_common", path)
+    if spec is None or spec.loader is None:
+        raise ContractError(f"missing shared helper: {path}")
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
 
 
-def _reject_json_constant(value: str) -> None:
-    raise ContractError(f"invalid JSON constant: {value}")
+_COMMON = _load_common()
 
 
 def _load_json_bytes(data: bytes, label: str) -> Any:
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ContractError(f"{label} is not UTF-8: {exc}") from exc
-    try:
-        return json.loads(
-            text,
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_json_constant,
-        )
-    except ContractError:
-        raise
-    except json.JSONDecodeError as exc:
-        raise ContractError(f"invalid {label} JSON: {exc.msg}") from exc
+    return _COMMON.load_strict_json(data, label, ContractError)
 
 
 def _read_bytes(path: str, label: str, allow_stdin: bool = False) -> bytes:

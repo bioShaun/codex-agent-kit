@@ -2,7 +2,7 @@
 
 将当前 Codex subagent 角色、调度协议和审查工具放在 Git 中维护，让多台机器使用同一套配置，也可以直接在 GitHub 网页或云端开发环境修改后同步。
 
-包含 8 个 Astra 角色、4 个 LazyCodex 角色、按需读取的调度协议、6 个辅助脚本，以及会话调度开关和委派相关的 hook。配置源是 `bundle/`；请在这里修改，提交后在各机器拉取并安装。
+包含 8 个 Astra 角色、4 个 LazyCodex 角色、按需读取的调度协议、7 个辅助脚本（含共享库 `_kit_common.py`），以及会话调度开关和委派相关的 hook。配置源是 `bundle/`；请在这里修改，提交后在各机器拉取并安装。
 
 在本仓库的新会话里说「继续复盘 Codex 子代理」即可接着上次的计划分析。`python3 recap.py status` 显示本机最近一轮交接。参见[增量复盘与归档](docs/recap.md)。
 
@@ -69,12 +69,12 @@ python3 install.py --target /path/to/codex-home --apply
 | 内容 | 安装行为 |
 |---|---|
 | `bundle/agents/*.toml` | 安装全部 12 个角色并显式注册；保留其他角色 |
-| `bundle/config.toml` | 合并其中的审查模型、子代理开关与默认子模型、并发参数 |
+| `bundle/config.toml` | 合并其中的审查模型、`[features] hooks = true`、子代理开关与默认子模型、并发参数 |
 | `bundle/astra-planner.md`、`bundle/protocols/manifest.json` 及其专项协议 | 安装完整协议集，按实际安装目录替换路径占位符；受管文件支持漂移检查和备份 |
-| 6 个辅助脚本 | 安装到目标目录根部；脚本通过相邻文件定位依赖 |
+| 7 个辅助脚本 | 安装到目标目录根部（含 `_kit_common.py`）；脚本通过相邻文件定位依赖 |
 | `bundle/hooks/astra_mode.py` | 注册 UserPromptSubmit 和 SessionStart，供委派 hook 共用会话状态 |
 | `bundle/hooks/force_fork_turns_none.py`、`reviewer_start_contract.py` | 合并 PreToolUse 和 SubagentStart 条目，OFF 时不改动调用和子代理上下文 |
-| 全局指令 | 更新独立的收尾规则与委派入口，非空 `AGENTS.override.md` 优先，否则使用 `AGENTS.md` |
+| 全局指令 | 由 `bundle/delivery-scope.md` 与 `bundle/delegation-entry.md` 模板更新两个独立区块，非空 `AGENTS.override.md` 优先，否则使用 `AGENTS.md` |
 | 本机记录 | `.codex-agent-kit.json` 保存受管文件及收尾规则的哈希，`backups/` 保存每次修改前的版本 |
 
 已有主模型、provider、登录、API、MCP、插件、权限和项目 trust 配置保持原值。首次合并需要修改 `config.toml` 时，会重新序列化 TOML：**值保留，注释与格式不保留**，原文在备份中；配置已经一致时不重写文件。输出只列文件名，不打印配置或密钥。
@@ -95,9 +95,11 @@ Root 的模型和推理强度由本机配置和会话选择决定，以当前会
 
 ### 首版试用与纠正
 
-客户界面和解释性报告首次可用时，由全新 `astra_evaluator` 只看用户入口，按问题独立试用一次。Root 对照来源核实，需审时另派 Reviewer。试用题与核对依据分开，参见[脱敏样例](docs/user-trials.md)。
+客户界面和解释性报告首次可用时，由全新 `astra_evaluator` 只看用户入口，按问题独立试用一次。Root 对照来源核实后再批量推广、送整包审查或宣告完成。试用题与核对依据分开，参见[脱敏样例](docs/user-trials.md)。
 
-升级前先结束在途审查；已冻结的旧包不能跨工具或协议版本使用。新建 spec 需要 [user_check](bundle/protocols/review.md#用户效果证据)，第四次退回起还需 `reassessment.previous_stop`。`review-workflow.py route` 给出[停派与接管判断](bundle/protocols/execution.md#重复失败与接管)，不会自行终止进程、切换模型或修改任务。旧会话如未加载新角色，不能把已有实现线程当作独立试用者。
+待复审的修复标为 `pending_review`，保留失败计数。收到通过回执后在新草稿更新原批次；历史 `passed` 需要匹配的回执。对约定等复审后再提交的正式计算和发布，按[执行前核对](bundle/protocols/review.md#执行前核对)运行 `before-action`。它不会拦截绕过该命令的操作。
+
+升级前先结束在途审查；在途旧包不能跨工具或协议版本使用，但 `goal_history` 中已关闭目标的历史回执在升级后仍可校验自身哈希并回放。多轮审查推荐用 `review-workflow.py series`（`init`/`goal`/`prepare`/`receive`/`status`）自动维护 `prior_returns`、`baseline_manifest` 和 `goal_history`。新建 spec 需要 [user_check](bundle/protocols/review.md#用户效果证据)，第四次退回起还需 `reassessment.previous_stop`。`review-workflow.py route` 给出[停派与接管判断](bundle/protocols/execution.md#重复失败与接管)，不会自行终止进程、切换模型或修改任务。旧会话如未加载新角色，不能把已有实现线程当作独立试用者。
 
 用户可见的复审从第二次退回起提供 [goal_history](bundle/protocols/review.md#按目标记录修正历史)。同一目标跨工作表、语言和入口累计，执行 `route --history draft.json`，在修正前检查 action。用户可见的 final 需要 [delivery](bundle/protocols/review.md#交付入口核验)。先审后发的包可以标记 pending，发布获准后再对真实入口执行 `verify-delivery`。审查通过与交付版本匹配单独记录。
 
@@ -154,4 +156,4 @@ python3 -m unittest discover -s tests -v
 bash -n bundle/review-readonly.sh
 ```
 
-GitHub Actions 会执行相同的离线检查，不读取账号凭据或调用模型。请参见 [配置说明](docs/configuration.md)。
+GitHub Actions 会执行相同的离线检查，不读取账号凭据或调用模型。请参见 [配置说明](docs/configuration.md) 与 [Codex 宿主兼容性与历史实测记录](docs/codex-host-notes.md)。

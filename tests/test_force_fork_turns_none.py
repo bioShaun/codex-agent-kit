@@ -11,12 +11,15 @@ ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "bundle" / "hooks" / "force_fork_turns_none.py"
 
 
-def run_hook(raw: bytes) -> subprocess.CompletedProcess:
+def run_hook(raw: bytes, *, safe_path: bool = False) -> subprocess.CompletedProcess:
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    if safe_path:
+        env["PYTHONSAFEPATH"] = "1"
     return subprocess.run(
         [sys.executable, str(HOOK)],
         input=raw,
         capture_output=True,
-        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+        env=env,
     )
 
 
@@ -144,6 +147,16 @@ class ForceForkTurnsNoneTests(unittest.TestCase):
             {"agent_type": "astra_locator", "task_name": "x", "message": "hi"},
             hook_event_name="PostToolUse",
         ))
+
+    def test_session_id_edge_cases_do_not_fail_open(self):
+        tool_input = {"agent_type": "astra_locator", "task_name": "s", "message": "hi"}
+        for sid in (None, "", "urn:codex:sess.1"):
+            with self.subTest(session_id=sid):
+                proc = run_hook(event(tool_input, session_id=sid), safe_path=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, b"")
+                updated = json.loads(proc.stdout)["hookSpecificOutput"]["updatedInput"]
+                self.assertEqual(updated["fork_turns"], "none")
 
 
 if __name__ == "__main__":

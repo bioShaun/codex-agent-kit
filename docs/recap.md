@@ -12,6 +12,10 @@
 
 ## 严重程度和返工来源
 
+提出调整前查阅[决策笔记](../.agents/notes/README.md)，尤其核对[按退回轮次停工](../.agents/notes/rejected/process/2026-12-30-review-round-cutoff.md)和[首版试用证据](../.agents/notes/implemented/process/2026-12-30-first-preview-evidence.md)的适用条件。遇到值得长期保留的取舍，记录未采用的方案、原因和重议条件；日常统计只留本机。
+
+对已加载新版的任务，按[审查证据](../.agents/notes/implemented/process/2026-12-30-review-evidence.md)核对 `pending_review` 前后的失败计数、同批回执和下一次派发。约定等审查后再计算或发布时，对照 receive、`before-action` 和实际提交时间（含排队）；缺少记录单列。按[兼容范围](../.agents/notes/implemented/process/2026-12-30-compatibility-scope.md)核对是否在继续适配前查明支持依据。
+
 用户可见任务先抽查首个可用版本至第一次整包审查之间的真实试用记录。对照用户原问题、`user_check` 的对照样例与首次预览反馈，标记“用户指出且本可提前发现”的缺口，区分后加需求。检查 `internal_reason` 与 `blocked` 是否合适。重复修复按同一验收条件和实际修复者核实失败次数、接管前停写、接管后是否通过；不同缺陷的连续退回单列。不能把填写字段当作改善效果。
 
 Evaluator 试点单列实际模型与 effort、首次试用时点、是否提前给出答案、试用耗时、发现且由来源确认的缺口、用户后来指出的漏项。以用户目标为单位比较首版可用时间和首次反馈中原需求遗漏，区分无反馈与认可。两版仍未解决或两轮停滞时核对 `route` 和下一次实际动作。对照[脱敏试用题](user-trials.md)，只在出现新类型时补题。

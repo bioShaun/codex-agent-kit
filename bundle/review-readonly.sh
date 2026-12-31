@@ -19,17 +19,23 @@ for dependency in python3; do
     exit 127
   fi
 done
-# Keep a stable request for both dispatch and result checks; scratch stays in cwd.
+# Keep a stable request for both dispatch and result checks.
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-review_scratch="$(mktemp -d "$PWD/.astra-review.XXXXXXXX")"
-trap 'rm -rf -- "$review_scratch"' EXIT
-export TMPDIR="$review_scratch"
 artifact_dir=''
 if [[ $# -eq 3 ]]; then
   # No -p: refuse an existing output; its parent must already exist.
   mkdir -- "$3"
   artifact_dir="$(cd -- "$3" && pwd)"
 fi
+if [[ -n "${REVIEW_READONLY_SCRATCH_BASE:-}" ]]; then
+  review_scratch="$(mktemp -d "$REVIEW_READONLY_SCRATCH_BASE/.astra-review.XXXXXXXX")"
+elif [[ -n "$artifact_dir" ]]; then
+  review_scratch="$(mktemp -d "$artifact_dir/.scratch.XXXXXXXX")"
+else
+  review_scratch="$(mktemp -d "$PWD/.astra-review.XXXXXXXX")"
+fi
+trap 'rm -rf -- "$review_scratch"' EXIT
+export TMPDIR="$review_scratch"
 record_phase() {
   if [[ -n "$artifact_dir" ]]; then
     python3 -c 'import datetime,json,sys,time; f=open(sys.argv[1], "a"); f.write(json.dumps({"phase":sys.argv[2],"status":sys.argv[3],"utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),"monotonic_seconds":time.monotonic()})+"\n"); f.close()' "$artifact_dir/timing.jsonl" "$1" "${2:-}"
@@ -80,12 +86,16 @@ if [[ -n "$artifact_dir" ]]; then
 else
   final_file="$review_scratch/final.txt"
 fi
+parent_effort="${REVIEW_READONLY_PARENT_EFFORT:-low}"
+case "$parent_effort" in
+  low|medium|high|xhigh) ;;
+  *) printf 'review-readonly: invalid REVIEW_READONLY_PARENT_EFFORT: %s\n' "$parent_effort" >&2; exit 2 ;;
+esac
 record_phase preflight_finished
 # The parent is a relay: probe, spawn, wait, relay. Its own reasoning latency is
 # charged against the same external deadline as the child's review, so it runs
 # at low effort. The child keeps the effort fixed in its role file; verify from
 # the child's turn_context, never from the parent's self-report.
-parent_effort="${REVIEW_READONLY_PARENT_EFFORT:-low}"
 record_phase model_started
 set +e
 {
@@ -140,11 +150,11 @@ case "$launcher_status" in
     python3 "$script_dir/review-contract.py" result "$request_file" "$final_file" >&2
     contract_status=$?
     set -e
+    record_phase result_check_finished "$contract_status"
     if [[ "$contract_status" -ne 0 ]]; then
       printf 'review-readonly: contract_error; do not accept this review\n' >&2
       exit "$contract_status"
     fi
-    record_phase result_check_finished "$contract_status"
     printf 'review-readonly: result format valid; verify verdict, source freshness, validation and both permission probes before acceptance\n' >&2
     ;;
   124) printf 'review-readonly: %s-second deadline exceeded\n' "$review_timeout" >&2 ;;
