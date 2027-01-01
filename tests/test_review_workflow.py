@@ -759,5 +759,33 @@ class ReviewWorkflowContractErrorTests(unittest.TestCase):
         self.assertEqual(st["route"]["goals"]["export"]["status"], "passed")
 
 
+    def test_shared_dependency_change_invalidates_prepared_review(self):
+        import shutil
+        copied = self.root / "copied-bundle"
+        shutil.copytree(ROOT / "bundle", copied)
+        script = copied / "review-workflow.py"
+
+        def run(*args):
+            return subprocess.run([sys.executable, "-B", str(script), *args],
+                                  capture_output=True, text=True, check=False)
+
+        self.prepare_package("code")
+        status = run("status")
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+        package = self.root / "copied-package"
+        prepared = run("prepare", "--spec", str(self.root / "spec-code" / "spec.json"),
+                       "--output", str(package), "--protocol-sha256",
+                       json.loads(status.stdout)["protocol_sha256"])
+        self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
+        initial = run("check", str(package))
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+
+        common = copied / "_kit_common.py"
+        with common.open("a", encoding="utf-8") as handle:
+            handle.write("\n# Changed shared dependency.\n")
+        checked = run("check", str(package))
+        self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
+        self.assertIn("dependency_sha256", json.loads(checked.stdout)["contract_error"])
+
 if __name__ == "__main__":
     unittest.main()
