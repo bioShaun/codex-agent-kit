@@ -193,12 +193,15 @@ def protocol_hash() -> str:
 
 
 def current_revisions() -> dict[str, str]:
-    dependency = sibling("review-contract.py")
+    dependencies = {
+        name: file_hash(sibling(name), "validator dependency")
+        for name in ("review-contract.py", "_kit_common.py")
+    }
     return {
         "protocol_sha256": protocol_hash(),
         "helper_sha256": file_hash(Path(__file__).resolve(), "workflow helper"),
         "helper_revision": REVISION,
-        "dependency_sha256": file_hash(dependency, "validator dependency"),
+        "dependency_sha256": sha_bytes(json_bytes(dependencies)),
     }
 
 
